@@ -9,6 +9,7 @@
 
 #include <RHI/DX12.h>
 #include <RHI/Fence.h>
+#include <Atom/RHI/DeviceBufferPool.h>
 #include <Atom/RHI/DeviceStreamingImagePool.h>
 
 #include <AzCore/std/parallel/atomic.h>
@@ -53,9 +54,15 @@ namespace AZ
                 ID3D12Fence* tileMappingFence,
                 uint64_t tileMappingFenceValue);
 
+            //! Queues all Zstd/raw buffer chunks described in request.m_directStorageSource directly into a DX12 buffer resource.
+            //! Signals request.m_fenceToSignal (if set) as well as internal upload fence; returns fence value > 0 on success or 0 on fallback.
+            uint64_t QueueBufferUpload(const RHI::DeviceBufferStreamRequest& request);
+
             void ProcessCallbacks(uint64_t fenceValue);
 
             uint64_t GetCompletedRequestCount() const;
+            uint64_t GetTextureRequestCount() const;
+            uint64_t GetBufferRequestCount() const;
             uint64_t GetCompressedBytesRead() const;
             uint64_t GetUncompressedBytesWritten() const;
             const AZStd::string& GetZstdSupportString() const;
@@ -68,6 +75,7 @@ namespace AZ
                 RHI::CompleteCallback m_completeCallback;
                 uint64_t m_fenceValue = 0;
                 uint32_t m_requestCount = 0;
+                bool m_isBufferUpload = false;
                 uint64_t m_compressedBytes = 0;
                 uint64_t m_uncompressedBytes = 0;
             };
@@ -85,6 +93,8 @@ namespace AZ
             bool m_initialized = false;
             AZStd::string m_zstdSupportString;
             AZStd::atomic<uint64_t> m_completedRequests{ 0 };
+            AZStd::atomic<uint64_t> m_textureRequests{ 0 };
+            AZStd::atomic<uint64_t> m_bufferRequests{ 0 };
             AZStd::atomic<uint64_t> m_compressedBytesRead{ 0 };
             AZStd::atomic<uint64_t> m_uncompressedBytesWritten{ 0 };
         };

@@ -49,5 +49,15 @@ namespace AZ
         {
             return m_memoryView.GetGpuAddress();
         }
+
+        void Buffer::SetDirectStorageFenceValue(uint64_t fenceValue)
+        {
+            m_directStorageFenceValue = fenceValue;
+        }
+
+        uint64_t Buffer::GetDirectStorageFenceValue() const
+        {
+            return m_directStorageFenceValue;
+        }
     }
 }

@@ -54,6 +54,7 @@ namespace AZ
             RHI::ResultCode MapBufferInternal(const RHI::DeviceBufferMapRequest& mapRequest, RHI::DeviceBufferMapResponse& response) override;
             void UnmapBufferInternal(RHI::DeviceBuffer& buffer) override;
             RHI::ResultCode StreamBufferInternal(const RHI::DeviceBufferStreamRequest& request) override;
+            bool SupportDirectStorageInternal() const override;
             void ComputeFragmentation() const override;
             //////////////////////////////////////////////////////////////////////////
 

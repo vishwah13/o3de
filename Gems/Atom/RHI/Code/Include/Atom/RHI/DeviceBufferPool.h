@@ -10,6 +10,9 @@
 #include <Atom/RHI.Reflect/BufferPoolDescriptor.h>
 #include <Atom/RHI/DeviceBufferPoolBase.h>
 
+#include <AzCore/std/containers/vector.h>
+#include <AzCore/std/string/string.h>
+
 namespace AZ::RHI
 {
     class DeviceFence;
@@ -63,6 +66,36 @@ namespace AZ::RHI
         void* m_data = nullptr;
     };
 
+    //! Compression codec used by a DirectStorage buffer chunk.
+    enum class BufferCompressionFormat : uint8_t
+    {
+        None = 0,
+        Zstd = 1
+    };
+
+    //! Describes one contiguous compressed or uncompressed byte range inside a sidecar file
+    //! writing into an RHI buffer at m_bufferOffset.
+    struct BufferDirectStorageChunk
+    {
+        uint64_t m_bufferOffset = 0;
+        uint64_t m_fileOffset = 0;
+        uint32_t m_compressedSize = 0;
+        uint32_t m_uncompressedSize = 0;
+        BufferCompressionFormat m_compressionFormat = BufferCompressionFormat::None;
+    };
+
+    //! Describes a file-backed DirectStorage source for streaming into a GPU buffer.
+    struct BufferDirectStorageSource
+    {
+        AZStd::string m_filePath;
+        AZStd::vector<BufferDirectStorageChunk> m_chunks;
+
+        bool IsValid() const
+        {
+            return !m_filePath.empty() && !m_chunks.empty();
+        }
+    };
+
     //! A structure used as an argument to DeviceBufferPool::StreamBuffer.
     template <typename BufferClass, typename FenceClass>
     struct BufferStreamRequestTemplate
@@ -83,6 +116,10 @@ namespace AZ::RHI
         /// for the duration of the upload operation (i.e. until m_callbackFunction
         /// is invoked).
         const void* m_sourceData = nullptr;
+
+        /// Optional file-backed DirectStorage source. When valid and supported by the pool backend,
+        /// uploads directly from file/GPU-Zstd without CPU staging copies.
+        BufferDirectStorageSource m_directStorageSource;
     };
 
     using DeviceBufferMapRequest = BufferMapRequestTemplate<DeviceBuffer>;
@@ -166,6 +203,9 @@ namespace AZ::RHI
         //! upload completes.
         ResultCode StreamBuffer(const DeviceBufferStreamRequest& request);
 
+        //! Returns true if this buffer pool supports file-backed DirectStorage uploads.
+        bool SupportDirectStorage() const;
+
         //! Returns the buffer descriptor used to initialize the buffer pool. Descriptor contents
         //! are undefined for uninitialized pools.
         const BufferPoolDescriptor& GetDescriptor() const override final;
@@ -211,6 +251,9 @@ namespace AZ::RHI
 
         /// Called when a buffer is being streamed asynchronously.
         virtual ResultCode StreamBufferInternal(const DeviceBufferStreamRequest& request);
+
+        /// Returns true if the backend supports file-backed DirectStorage buffer uploads.
+        virtual bool SupportDirectStorageInternal() const;
 
         //Called in order to do a simple mem copy allowing Null rhi to opt out
         virtual void BufferCopy(void* destination, const void* source, size_t num);

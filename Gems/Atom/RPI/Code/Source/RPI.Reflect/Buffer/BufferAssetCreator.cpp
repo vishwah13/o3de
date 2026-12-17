@@ -24,6 +24,22 @@ namespace AZ
             m_asset->m_compressionFormat = compressionFormat;
         }
 
+        void BufferAssetCreator::SetDirectStoragePayload(DirectStorageBufferPayloadDesc&& payload)
+        {
+            if (!ValidateIsReady())
+            {
+                return;
+            }
+
+            m_asset->m_directStoragePayload = AZStd::move(payload);
+            if (m_asset->m_directStoragePayload.IsValid())
+            {
+                m_asset->m_compressionFormat = BufferAsset::CompressionFormat::Uncompressed;
+                m_asset->m_buffer.clear();
+                m_asset->m_buffer.shrink_to_fit();
+            }
+        }
+
         void BufferAssetCreator::SetBuffer(const void* initialData, const size_t initialDataSize, const RHI::BufferDescriptor& descriptor)
         {
             if (!ValidateIsReady())

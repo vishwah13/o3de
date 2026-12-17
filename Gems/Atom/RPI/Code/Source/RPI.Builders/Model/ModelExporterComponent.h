@@ -65,6 +65,11 @@ namespace AZ
                 const AssetExportContext& assetContext,
                 SceneAPI::Events::ExportEventContext& eventContext,
                 const char* assetTypeDebugName) const;
+
+            bool ExportBufferAsset(
+                const Data::Asset<class BufferAsset>& bufferAsset,
+                const AssetExportContext& assetContext,
+                SceneAPI::Events::ExportEventContext& eventContext) const;
         };
     } // namespace RPI
 } // namespace AZ

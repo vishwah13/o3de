@@ -159,6 +159,9 @@ namespace AZ::RHI
         //! upload completes.
         ResultCode StreamBuffer(const BufferStreamRequest& request);
 
+        //! Returns true if all active device pools support file-backed DirectStorage uploads.
+        bool SupportDirectStorage() const;
+
         //! Returns the buffer descriptor used to initialize the buffer pool. Descriptor contents
         //! are undefined for uninitialized pools.
         const BufferPoolDescriptor& GetDescriptor() const override final;

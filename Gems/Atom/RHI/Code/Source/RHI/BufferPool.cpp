@@ -350,12 +350,13 @@ namespace AZ::RHI
         {
             auto* buffer = request.m_buffer->GetDeviceBuffer(deviceIndex).get();
 
-            DeviceBufferStreamRequest bufferStreamRequest{ request.m_fenceToSignal ? request.m_fenceToSignal->GetDeviceFence(deviceIndex).get()
-                                                                             : nullptr,
-                                                     buffer,
-                                                     request.m_byteOffset,
-                                                     request.m_byteCount,
-                                                     request.m_sourceData };
+            DeviceBufferStreamRequest bufferStreamRequest;
+            bufferStreamRequest.m_fenceToSignal = request.m_fenceToSignal ? request.m_fenceToSignal->GetDeviceFence(deviceIndex).get() : nullptr;
+            bufferStreamRequest.m_buffer = buffer;
+            bufferStreamRequest.m_byteOffset = request.m_byteOffset;
+            bufferStreamRequest.m_byteCount = request.m_byteCount;
+            bufferStreamRequest.m_sourceData = request.m_sourceData;
+            bufferStreamRequest.m_directStorageSource = request.m_directStorageSource;
 
             return deviceBufferPool->StreamBuffer(bufferStreamRequest);
         });
@@ -364,6 +365,20 @@ namespace AZ::RHI
     const BufferPoolDescriptor& BufferPool::GetDescriptor() const
     {
         return m_descriptor;
+    }
+
+    bool BufferPool::SupportDirectStorage() const
+    {
+        if (m_deviceObjects.empty())
+        {
+            return false;
+        }
+        bool supportsDirectStorage = true;
+        IterateObjects<DeviceBufferPool>([&supportsDirectStorage]([[maybe_unused]] auto deviceIndex, auto deviceBufferPool)
+        {
+            supportsDirectStorage &= deviceBufferPool->SupportDirectStorage();
+        });
+        return supportsDirectStorage;
     }
 
     void BufferPool::ValidateBufferMap([[maybe_unused]] Buffer& buffer, bool isDataValid)

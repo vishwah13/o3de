@@ -30,8 +30,20 @@
 #include <cinttypes>
 
 #include <Atom/RPI.Builders/Model/ModelExporterContexts.h>
+#include <Atom/RPI.Reflect/Buffer/BufferAsset.h>
+#include <Atom/RPI.Reflect/Buffer/BufferAssetCreator.h>
 #include <Atom/RPI.Reflect/Material/MaterialAsset.h>
+#include <Atom/RHI/Buffer.h>
+#include <AzCore/IO/SystemFile.h>
 #include <AzCore/Settings/SettingsRegistry.h>
+
+#include <zstd.h>
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+#include <AzCore/PlatformIncl.h>
+#include <dstorage.h>
+#include <wrl/client.h>
+#endif
 
 namespace AZ
 {
@@ -192,7 +204,7 @@ namespace AZ
                                     DataStream::ST_BINARY
                                 };
 
-                                if (!ExportAsset(indexBufferAsset, bufferExportContext, exportEventContext, "Buffer"))
+                                if (!ExportBufferAsset(indexBufferAsset, bufferExportContext, exportEventContext))
                                 {
                                     return SceneAPI::Events::ProcessingResult::Failure;
                                 }
@@ -215,7 +227,7 @@ namespace AZ
                                     DataStream::ST_BINARY
                                 };
 
-                                if (!ExportAsset(bufferAsset, bufferExportContext, exportEventContext, "Buffer"))
+                                if (!ExportBufferAsset(bufferAsset, bufferExportContext, exportEventContext))
                                 {
                                     return SceneAPI::Events::ProcessingResult::Failure;
                                 }
@@ -291,6 +303,203 @@ namespace AZ
             } //foreach meshGroup
 
             return SceneAPI::Events::ProcessingResult::Success;
+        }
+
+        bool ModelExporterComponent::ExportBufferAsset(
+            const Data::Asset<BufferAsset>& bufferAsset,
+            const AssetExportContext& assetContext,
+            SceneAPI::Events::ExportEventContext& context) const
+        {
+            constexpr uint64_t DirectStorageMinBufferBytes = 64u * 1024u;
+            constexpr size_t DirectStorageChunkBytes = 256u * 1024u;
+
+            if (!bufferAsset ||
+                bufferAsset->GetBufferDescriptor().m_byteCount < DirectStorageMinBufferBytes ||
+                bufferAsset->GetCompressionFormat() != BufferAsset::CompressionFormat::Uncompressed ||
+                bufferAsset->GetBuffer().empty())
+            {
+                return ExportAsset(bufferAsset, assetContext, context, "Buffer");
+            }
+
+            const Uuid assetUuid = bufferAsset.GetId().m_guid;
+            if (assetUuid != assetContext.m_sourceUuid)
+            {
+                AZ_Assert(false, "All product UUIDs should be the same as the scene source UUID");
+                return false;
+            }
+
+            const AZStd::span<const uint8_t> rawBytes = bufferAsset->GetBuffer();
+            const uint32_t sidecarSubId = BufferAsset::MakeDirectStorageSubId(bufferAsset.GetId().m_subId);
+            const AZStd::string dsbufFileName = SceneAPI::Utilities::FileUtilities::CreateOutputFileName(
+                assetContext.m_relativeFileName,
+                context.GetOutputDirectory(),
+                BufferAsset::DirectStorageExtension,
+                context.GetScene().GetSourceExtension());
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+            Microsoft::WRL::ComPtr<IDStorageCompressionCodec> dsCodec;
+            if (FAILED(DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_ZSTD, 0, IID_PPV_ARGS(&dsCodec))))
+            {
+                dsCodec.Reset();
+            }
+#endif
+
+            DirectStorageBufferPayloadDesc dsPayload;
+            dsPayload.m_sidecarSubId = sidecarSubId;
+
+            AZStd::vector<uint8_t> dsbufBlob;
+            dsbufBlob.reserve(rawBytes.size() / 2);
+            AZStd::vector<uint8_t> compressedScratch;
+
+            for (size_t offset = 0; offset < rawBytes.size(); offset += DirectStorageChunkBytes)
+            {
+                const size_t uncompressedSize = AZStd::min(DirectStorageChunkBytes, rawBytes.size() - offset);
+                const uint8_t* srcPtr = rawBytes.data() + offset;
+
+                size_t compressedSize = 0;
+                bool useZstd = false;
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+                if (dsCodec)
+                {
+                    const size_t maxBound = dsCodec->CompressBufferBound(uncompressedSize);
+                    compressedScratch.resize(maxBound);
+                    if (SUCCEEDED(dsCodec->CompressBuffer(
+                        srcPtr,
+                        uncompressedSize,
+                        DSTORAGE_COMPRESSION_DEFAULT,
+                        compressedScratch.data(),
+                        compressedScratch.size(),
+                        &compressedSize)) &&
+                        compressedSize > 0 && compressedSize < uncompressedSize)
+                    {
+                        useZstd = true;
+                    }
+                }
+#endif
+                if (!useZstd)
+                {
+                    const size_t maxBound = ZSTD_compressBound(uncompressedSize);
+                    compressedScratch.resize(maxBound);
+                    const size_t zstdRes = ZSTD_compress(
+                        compressedScratch.data(),
+                        compressedScratch.size(),
+                        srcPtr,
+                        uncompressedSize,
+                        ZSTD_CLEVEL_DEFAULT);
+                    if (!ZSTD_isError(zstdRes) && zstdRes > 0 && zstdRes < uncompressedSize)
+                    {
+                        compressedSize = zstdRes;
+                        useZstd = true;
+                    }
+                }
+
+                DirectStorageBufferChunkDesc chunk;
+                chunk.m_bufferOffset = offset;
+                chunk.m_fileOffset = dsbufBlob.size();
+                chunk.m_uncompressedSize = static_cast<uint32_t>(uncompressedSize);
+
+                if (useZstd)
+                {
+                    chunk.m_compressedSize = static_cast<uint32_t>(compressedSize);
+                    chunk.m_compressionFormat = static_cast<uint8_t>(RHI::BufferCompressionFormat::Zstd);
+                    dsbufBlob.insert(dsbufBlob.end(), compressedScratch.begin(), compressedScratch.begin() + compressedSize);
+                }
+                else
+                {
+                    chunk.m_compressedSize = static_cast<uint32_t>(uncompressedSize);
+                    chunk.m_compressionFormat = static_cast<uint8_t>(RHI::BufferCompressionFormat::None);
+                    dsbufBlob.insert(dsbufBlob.end(), srcPtr, srcPtr + uncompressedSize);
+                }
+
+                dsPayload.m_chunks.push_back(chunk);
+            }
+
+            if (!dsPayload.IsValid() || dsbufBlob.empty())
+            {
+                return ExportAsset(bufferAsset, assetContext, context, "Buffer");
+            }
+
+            AZ::IO::SystemFile dsbufFile;
+            if (!dsbufFile.Open(dsbufFileName.c_str(),
+                AZ::IO::SystemFile::SF_OPEN_CREATE | AZ::IO::SystemFile::SF_OPEN_CREATE_PATH | AZ::IO::SystemFile::SF_OPEN_WRITE_ONLY))
+            {
+                return ExportAsset(bufferAsset, assetContext, context, "Buffer");
+            }
+
+            const AZ::IO::SystemFile::SizeType written = dsbufFile.Write(dsbufBlob.data(), dsbufBlob.size());
+            dsbufFile.Close();
+            if (written != static_cast<AZ::IO::SystemFile::SizeType>(dsbufBlob.size()))
+            {
+                return ExportAsset(bufferAsset, assetContext, context, "Buffer");
+            }
+
+            BufferAssetCreator creator;
+            creator.Begin(bufferAsset.GetId());
+            creator.SetBufferName(bufferAsset->GetName());
+            if (bufferAsset->GetPoolAsset().GetId().IsValid())
+            {
+                creator.SetPoolAsset(bufferAsset->GetPoolAsset());
+            }
+            if (bufferAsset->GetCommonPoolType() != CommonBufferPoolType::Invalid)
+            {
+                creator.SetUseCommonPool(bufferAsset->GetCommonPoolType());
+            }
+            creator.SetBufferViewDescriptor(bufferAsset->GetBufferViewDescriptor());
+            creator.SetBuffer(nullptr, 0, bufferAsset->GetBufferDescriptor());
+            creator.SetDirectStoragePayload(AZStd::move(dsPayload));
+
+            Data::Asset<BufferAsset> slimBufferAsset;
+            if (!creator.End(slimBufferAsset))
+            {
+                return ExportAsset(bufferAsset, assetContext, context, "Buffer");
+            }
+            slimBufferAsset.SetHint(bufferAsset.GetHint());
+
+            context.GetProductList().AddProduct(
+                dsbufFileName, assetUuid, BufferAsset::GetDirectStorageBlobAssetType(), AZStd::nullopt, sidecarSubId);
+
+            const AZStd::string assetFileName = SceneAPI::Utilities::FileUtilities::CreateOutputFileName(
+                assetContext.m_relativeFileName, context.GetOutputDirectory(), assetContext.m_extension,
+                context.GetScene().GetSourceExtension());
+
+            if (!Utils::SaveObjectToFile(assetFileName, assetContext.m_dataStreamType, slimBufferAsset.Get()))
+            {
+                AZ_Error(s_exporterName, false, "Failed to save Buffer to file %s", assetFileName.c_str());
+                return false;
+            }
+
+            const uint32_t assetSubId = slimBufferAsset.GetId().m_subId;
+            SceneAPI::Events::ExportProduct& product = context.GetProductList().AddProduct(
+                assetFileName, assetUuid, slimBufferAsset->GetType(), AZStd::nullopt, assetSubId);
+
+            product.m_productDependencies.push_back(SceneAPI::Events::ExportProduct{
+                {},
+                assetUuid,
+                BufferAsset::GetDirectStorageBlobAssetType(),
+                AZStd::nullopt,
+                sidecarSubId,
+                AZ::Data::ProductDependencyInfo::CreateFlags(AZ::Data::AssetLoadBehavior::NoLoad)
+                });
+
+            AssetBuilderSDK::JobProduct jobProduct;
+            if (!AssetBuilderSDK::OutputObject(slimBufferAsset.Get(), assetFileName, slimBufferAsset->GetType(), assetSubId, jobProduct))
+            {
+                AZ_Assert(false, "Failed to output product dependencies.");
+                return false;
+            }
+            for (auto& dependency : jobProduct.m_dependencies)
+            {
+                product.m_productDependencies.push_back(SceneAPI::Events::ExportProduct{
+                    {},
+                    dependency.m_dependencyId.m_guid,
+                    {},
+                    AZStd::nullopt,
+                    dependency.m_dependencyId.m_subId,
+                    dependency.m_flags
+                    });
+            }
+            return true;
         }
 
         template<class T>

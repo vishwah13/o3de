@@ -7,6 +7,7 @@
  */
 
 #include <RHI/DirectStorageQueue_Windows.h>
+#include <RHI/Buffer.h>
 #include <RHI/Device.h>
 #include <RHI/Image.h>
 #include <RHI/Conversions.h>
@@ -91,8 +92,10 @@ namespace AZ
             {
                 AZ_Printf(
                     "DX12::DirectStorage",
-                    "Stats: completedRequests=%llu, compressedBytesRead=%llu, uncompressedBytesWritten=%llu, ZstdSupport=%s, gpuDecomp=%s, staging=%u MiB",
+                    "Stats: completedRequests=%llu (textureRequests=%llu, bufferRequests=%llu), compressedBytesRead=%llu, uncompressedBytesWritten=%llu, ZstdSupport=%s, gpuDecomp=%s, staging=%u MiB",
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetCompletedRequestCount()),
+                    static_cast<unsigned long long>(s_activeDirectStorageQueue->GetTextureRequestCount()),
+                    static_cast<unsigned long long>(s_activeDirectStorageQueue->GetBufferRequestCount()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetCompressedBytesRead()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetUncompressedBytesWritten()),
                     s_activeDirectStorageQueue->GetZstdSupportString().c_str(),
@@ -455,6 +458,7 @@ namespace AZ
                     entry.m_completeCallback = request.m_waitForUpload ? RHI::CompleteCallback{} : request.m_completeCallback;
                     entry.m_fenceValue = fenceValue;
                     entry.m_requestCount = totalRequests;
+                    entry.m_isBufferUpload = false;
                     entry.m_compressedBytes = totalCompressedBytes;
                     entry.m_uncompressedBytes = totalUncompressedBytes;
                     m_pendingUploads.push(AZStd::move(entry));
@@ -474,6 +478,158 @@ namespace AZ
                 AZ::SystemTickBus::QueueFunction([this] { ProcessCallbacks(uint64_t(-1)); });
             }
 
+            return fenceValue;
+        }
+
+        uint64_t DirectStorageQueue::QueueBufferUpload(const RHI::DeviceBufferStreamRequest& request)
+        {
+            AZ_PROFILE_SCOPE(RHI, "DirectStorageQueue: QueueBufferUpload");
+
+            if (!IsInitialized() || !request.m_buffer || !request.m_directStorageSource.IsValid())
+            {
+                return 0;
+            }
+
+            const RHI::BufferDirectStorageSource& source = request.m_directStorageSource;
+            Buffer& buffer = static_cast<Buffer&>(*request.m_buffer);
+            const MemoryView& memoryView = buffer.GetMemoryView();
+            ID3D12Resource* dx12Buffer = memoryView.GetMemory();
+            if (!dx12Buffer)
+            {
+                return 0;
+            }
+
+            AZStd::wstring wideFilePath;
+            AZStd::to_wstring(wideFilePath, source.m_filePath);
+            if (wideFilePath.empty())
+            {
+                return 0;
+            }
+
+            DX12Ptr<IDStorageFile> dsFile;
+            const HRESULT openHr = m_factory->OpenFile(wideFilePath.c_str(), IID_PPV_ARGS(dsFile.GetAddressOf()));
+            if (FAILED(openHr) || !dsFile)
+            {
+                AZ_Warning(
+                    "DX12::DirectStorage",
+                    false,
+                    "IDStorageFactory1::OpenFile failed for buffer sidecar '%s' (0x%08X). Falling back to CPU streaming.",
+                    source.m_filePath.c_str(),
+                    static_cast<unsigned int>(openHr));
+                return 0;
+            }
+
+            const uint64_t baseGpuOffset = memoryView.GetOffset() + request.m_byteOffset;
+            AZStd::vector<DSTORAGE_REQUEST> dsRequests;
+            dsRequests.reserve(source.m_chunks.size());
+
+            uint64_t totalCompressedBytes = 0;
+            uint64_t totalUncompressedBytes = 0;
+
+            for (const RHI::BufferDirectStorageChunk& chunk : source.m_chunks)
+            {
+                if (chunk.m_compressedSize == 0 ||
+                    chunk.m_uncompressedSize == 0 ||
+                    chunk.m_bufferOffset + chunk.m_uncompressedSize > request.m_byteCount)
+                {
+                    AZ_Warning(
+                        "DX12::DirectStorage",
+                        false,
+                        "Invalid DirectStorage buffer chunk range for '%s' (offset=%llu size=%u byteCount=%zu).",
+                        source.m_filePath.c_str(),
+                        static_cast<unsigned long long>(chunk.m_bufferOffset),
+                        chunk.m_uncompressedSize,
+                        request.m_byteCount);
+                    return 0;
+                }
+
+                DSTORAGE_REQUEST dsReq = {};
+                dsReq.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+                dsReq.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+                dsReq.Options.CompressionFormat =
+                    (chunk.m_compressionFormat == RHI::BufferCompressionFormat::Zstd)
+                    ? DSTORAGE_COMPRESSION_FORMAT_ZSTD
+                    : DSTORAGE_COMPRESSION_FORMAT_NONE;
+                dsReq.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+
+                dsReq.Source.File.Source = dsFile.Get();
+                dsReq.Source.File.Offset = chunk.m_fileOffset;
+                dsReq.Source.File.Size = chunk.m_compressedSize;
+
+                dsReq.Destination.Buffer.Resource = dx12Buffer;
+                dsReq.Destination.Buffer.Offset = baseGpuOffset + chunk.m_bufferOffset;
+                dsReq.Destination.Buffer.Size = chunk.m_uncompressedSize;
+
+                dsReq.UncompressedSize = chunk.m_uncompressedSize;
+                dsReq.Name = buffer.GetName().GetCStr();
+
+                dsRequests.push_back(dsReq);
+                totalCompressedBytes += chunk.m_compressedSize;
+                totalUncompressedBytes += chunk.m_uncompressedSize;
+            }
+
+            if (dsRequests.empty())
+            {
+                return 0;
+            }
+
+            ID3D12Fence* dx12FenceToSignal = nullptr;
+            uint64_t dx12FenceToSignalValue = 0;
+            if (request.m_fenceToSignal)
+            {
+                Fence& fence = static_cast<FenceImpl&>(*request.m_fenceToSignal).Get();
+                dx12FenceToSignal = fence.Get();
+                dx12FenceToSignalValue = fence.GetPendingValue();
+            }
+
+            uint64_t fenceValue = 0;
+            {
+                AZStd::lock_guard<AZStd::mutex> submitLock(m_submitMutex);
+
+                constexpr uint32_t maxBatch = DirectStorageQueueCapacity - 2u;
+                const uint32_t totalRequests = static_cast<uint32_t>(dsRequests.size());
+                uint32_t cursor = 0;
+
+                while (cursor < totalRequests)
+                {
+                    const uint32_t batchCount = AZStd::min(maxBatch, totalRequests - cursor);
+                    m_queue->EnqueueRequests(
+                        dsRequests.data() + cursor,
+                        batchCount,
+                        nullptr,
+                        0,
+                        DSTORAGE_ENQUEUE_REQUEST_FLAG_NONE);
+
+                    cursor += batchCount;
+                    if (cursor < totalRequests)
+                    {
+                        m_queue->Submit();
+                    }
+                }
+
+                if (dx12FenceToSignal)
+                {
+                    m_queue->EnqueueSignal(dx12FenceToSignal, dx12FenceToSignalValue);
+                }
+
+                fenceValue = m_uploadFence.Increment();
+                m_queue->EnqueueSignal(m_uploadFence.Get(), fenceValue);
+                m_queue->Submit();
+
+                {
+                    AZStd::lock_guard<AZStd::mutex> cbLock(m_callbackMutex);
+                    PendingUpload entry;
+                    entry.m_file = dsFile;
+                    entry.m_fenceValue = fenceValue;
+                    entry.m_requestCount = totalRequests;
+                    entry.m_isBufferUpload = true;
+                    entry.m_compressedBytes = totalCompressedBytes;
+                    entry.m_uncompressedBytes = totalUncompressedBytes;
+                    m_pendingUploads.push(AZStd::move(entry));
+                }
+            }
+
+            AZ::SystemTickBus::QueueFunction([this] { ProcessCallbacks(uint64_t(-1)); });
             return fenceValue;
         }
 
@@ -522,6 +678,14 @@ namespace AZ
             for (PendingUpload& item : completed)
             {
                 m_completedRequests.fetch_add(item.m_requestCount, AZStd::memory_order_relaxed);
+                if (item.m_isBufferUpload)
+                {
+                    m_bufferRequests.fetch_add(item.m_requestCount, AZStd::memory_order_relaxed);
+                }
+                else
+                {
+                    m_textureRequests.fetch_add(item.m_requestCount, AZStd::memory_order_relaxed);
+                }
                 m_compressedBytesRead.fetch_add(item.m_compressedBytes, AZStd::memory_order_relaxed);
                 m_uncompressedBytesWritten.fetch_add(item.m_uncompressedBytes, AZStd::memory_order_relaxed);
                 if (item.m_completeCallback)
@@ -540,6 +704,16 @@ namespace AZ
         uint64_t DirectStorageQueue::GetCompletedRequestCount() const
         {
             return m_completedRequests.load(AZStd::memory_order_relaxed);
+        }
+
+        uint64_t DirectStorageQueue::GetTextureRequestCount() const
+        {
+            return m_textureRequests.load(AZStd::memory_order_relaxed);
+        }
+
+        uint64_t DirectStorageQueue::GetBufferRequestCount() const
+        {
+            return m_bufferRequests.load(AZStd::memory_order_relaxed);
         }
 
         uint64_t DirectStorageQueue::GetCompressedBytesRead() const
@@ -567,8 +741,11 @@ namespace AZ
         bool DirectStorageQueue::IsUploadFinished(uint64_t) const { return true; }
         void DirectStorageQueue::WaitForUpload(uint64_t) {}
         uint64_t DirectStorageQueue::QueueUpload(const RHI::DeviceStreamingImageExpandRequest&, uint32_t, ID3D12Fence*, uint64_t) { return 0; }
+        uint64_t DirectStorageQueue::QueueBufferUpload(const RHI::DeviceBufferStreamRequest&) { return 0; }
         void DirectStorageQueue::ProcessCallbacks(uint64_t) {}
         uint64_t DirectStorageQueue::GetCompletedRequestCount() const { return 0; }
+        uint64_t DirectStorageQueue::GetTextureRequestCount() const { return 0; }
+        uint64_t DirectStorageQueue::GetBufferRequestCount() const { return 0; }
         uint64_t DirectStorageQueue::GetCompressedBytesRead() const { return 0; }
         uint64_t DirectStorageQueue::GetUncompressedBytesWritten() const { return 0; }
         const AZStd::string& DirectStorageQueue::GetZstdSupportString() const { return m_zstdSupportString; }

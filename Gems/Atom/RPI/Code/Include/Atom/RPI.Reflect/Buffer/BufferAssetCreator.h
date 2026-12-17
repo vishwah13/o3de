@@ -31,6 +31,9 @@ namespace AZ
             //! Set buffer's in-disk compression format.
             void SetCompressionFormat(const BufferAsset::CompressionFormat compressionFormat);
 
+            //! Attaches a DirectStorage .dsbuf sidecar payload and drops inline CPU buffer storage.
+            void SetDirectStoragePayload(DirectStorageBufferPayloadDesc&& payload);
+
             //! @brief Assigns data to the BufferAsset
             //! @detail The given buffer is copied to the BufferAsset's structure and
             //! will be cleaned up when the BufferAsset is destroyed.

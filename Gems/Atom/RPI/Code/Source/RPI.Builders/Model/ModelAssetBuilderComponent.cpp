@@ -2198,7 +2198,7 @@ namespace AZ
             size_t floatsPerElement = RHI::GetFormatSize(format) / sizeof(T);
             Outcome<Data::Asset<BufferAsset>> bufferOutcome;
             size_t originalSize = bufferData.size() * sizeof(T);
-            if (m_modelCompressionEnabled)
+            if (m_modelCompressionEnabled && originalSize < 64u * 1024u)
             {
                 AZStd::vector<AZ::u8> compressedBuffer(meshopt_encodeVertexBufferBound(bufferData.size() / floatsPerElement, RHI::GetFormatSize(format)));
                 compressedBuffer.resize_no_construct(meshopt_encodeVertexBuffer(compressedBuffer.data(), compressedBuffer.size(), bufferData.data(), bufferData.size() / floatsPerElement, RHI::GetFormatSize(format)));
@@ -2272,7 +2272,7 @@ namespace AZ
             {
                 Outcome<Data::Asset<BufferAsset>> indexBufferOutcome;
                 size_t originalSize = indices.size() * sizeof(uint32_t);
-                if (m_modelCompressionEnabled)
+                if (m_modelCompressionEnabled && originalSize < 64u * 1024u)
                 {
                     AZStd::vector<AZ::u8> compressedIndices(meshopt_encodeIndexBufferBound(indices.size(), positions.size() / RHI::GetFormatComponentCount(PositionFormat)));
                     compressedIndices.resize_no_construct(meshopt_encodeIndexBuffer(compressedIndices.data(), compressedIndices.size(), indices.data(), indices.size()));

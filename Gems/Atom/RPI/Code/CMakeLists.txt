@@ -280,7 +280,22 @@ if(PAL_TRAIT_BUILD_HOST_TOOLS)
                 Gem::${gem_name}.Edit
                 Gem::${gem_name}.Public
                 3rdParty::meshoptimizer
+                3rdParty::zstd
     )
+
+    if(${PAL_PLATFORM_NAME} STREQUAL "Windows")
+        find_package(DirectStorage QUIET)
+        if(DirectStorage_FOUND)
+            ly_target_link_libraries(Atom_RPI.Builders.Private.Object
+                PRIVATE
+                    3rdParty::DirectStorage
+            )
+            target_compile_definitions(Atom_RPI.Builders.Private.Object
+                PRIVATE
+                    AZ_DX12_USE_DIRECTSTORAGE=1
+            )
+        endif()
+    endif()
 
     ly_add_target(
         NAME ${gem_name}.Builders GEM_MODULE

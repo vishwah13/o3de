@@ -39,6 +39,9 @@ namespace AZ
             // The initial state for the graph compiler to use when compiling the resource transition chain.
             D3D12_RESOURCE_STATES m_initialAttachmentState = D3D12_RESOURCE_STATE_COMMON;
 
+            void SetDirectStorageFenceValue(uint64_t fenceValue);
+            uint64_t GetDirectStorageFenceValue() const;
+
             uint64_t GetDeviceAddress() const override;
 
         private:
@@ -68,6 +71,8 @@ namespace AZ
 
             // The number of resolve operations pending for this buffer.
             AZStd::atomic<uint32_t> m_pendingResolves = 0;
+
+            uint64_t m_directStorageFenceValue = 0;
         };
     }
 }

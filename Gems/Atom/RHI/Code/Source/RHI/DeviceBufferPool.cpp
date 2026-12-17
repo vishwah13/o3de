@@ -222,6 +222,11 @@ namespace AZ::RHI
         return StreamBufferInternal(request);
     }
 
+    bool DeviceBufferPool::SupportDirectStorage() const
+    {
+        return SupportDirectStorageInternal();
+    }
+
     const BufferPoolDescriptor& DeviceBufferPool::GetDescriptor() const
     {
         return m_descriptor;
@@ -235,6 +240,11 @@ namespace AZ::RHI
     ResultCode DeviceBufferPool::StreamBufferInternal([[maybe_unused]] const DeviceBufferStreamRequest& request)
     {
         return ResultCode::Unimplemented;
+    }
+
+    bool DeviceBufferPool::SupportDirectStorageInternal() const
+    {
+        return false;
     }
 
     bool DeviceBufferPool::ValidateNotProcessingFrame() const

@@ -16,7 +16,11 @@
 #include <Atom/RPI.Public/Buffer/BufferPool.h>
 #include <Atom/RPI.Public/Buffer/BufferSystemInterface.h>
 #include <AtomCore/Instance/InstanceDatabase.h>
+#include <AzCore/Asset/AssetManagerBus.h>
 #include <AzCore/Component/TickBus.h>
+#include <AzCore/IO/CompressionBus.h>
+#include <AzCore/IO/FileIO.h>
+#include <AzCore/IO/Path/Path.h>
 
 ATOM_RPI_PUBLIC_API AZ_DECLARE_BUDGET(RPI);
 
@@ -120,7 +124,204 @@ namespace AZ
 
             m_bufferViewDescriptor = bufferAsset.GetBufferViewDescriptor();
 
-            const uint32_t MinStreamSize = 64*1024; // Using streaming if the buffer data size is large than this size. Otherwise use init request to upload the data. 
+            const uint32_t MinStreamSize = 64*1024; // Using streaming if the buffer data size is large than this size. Otherwise use init request to upload the data.
+
+            const bool canTryDirectStorage = m_rhiBufferPool->SupportDirectStorage() && bufferAsset.HasDirectStoragePayload();
+            AZStd::string dsPhysicalFilePath;
+            uint64_t dsBaseOffset = 0;
+
+            if (canTryDirectStorage)
+            {
+                const DirectStorageBufferPayloadDesc& payload = bufferAsset.GetDirectStoragePayload();
+                const Data::AssetId sidecarAssetId(bufferAsset.GetId().m_guid, payload.m_sidecarSubId);
+
+                AZStd::string sidecarRelPath;
+                Data::AssetCatalogRequestBus::BroadcastResult(
+                    sidecarRelPath, &Data::AssetCatalogRequests::GetAssetPathById, sidecarAssetId);
+
+                if (sidecarRelPath.empty())
+                {
+                    Data::AssetCatalogRequestBus::BroadcastResult(
+                        sidecarRelPath, &Data::AssetCatalogRequests::GetAssetPathById, bufferAsset.GetId());
+                    if (!sidecarRelPath.empty())
+                    {
+                        AZ::IO::Path path(sidecarRelPath);
+                        path.ReplaceExtension(BufferAsset::DirectStorageExtension);
+                        sidecarRelPath = path.Native();
+                    }
+                }
+
+                if (!sidecarRelPath.empty())
+                {
+                    const AZ::IO::FixedMaxPath productsPath = AZ::IO::FixedMaxPath("@products@") / sidecarRelPath;
+                    auto* directIO = AZ::IO::FileIOBase::GetDirectInstance();
+
+                    bool foundInArchive = false;
+                    AZ::IO::CompressionInfo compInfo;
+                    AZ::IO::CompressionBus::Broadcast(
+                        &AZ::IO::CompressionBus::Events::FindCompressionInfo,
+                        foundInArchive,
+                        compInfo,
+                        AZ::IO::PathView(productsPath));
+
+                    if (directIO)
+                    {
+                        auto tryLooseFile = [&]() -> bool
+                        {
+                            if (auto resolved = directIO->ResolvePath(productsPath); resolved && directIO->Exists(resolved->c_str()))
+                            {
+                                dsPhysicalFilePath = resolved->Native();
+                                dsBaseOffset = 0;
+                                return true;
+                            }
+                            return false;
+                        };
+
+                        if (foundInArchive && compInfo.m_conflictResolution == AZ::IO::ConflictResolution::PreferFile)
+                        {
+                            if (!tryLooseFile() && !compInfo.m_isCompressed)
+                            {
+                                if (auto resolvedPak = directIO->ResolvePath(compInfo.m_archiveFilename.GetAbsolutePath()); resolvedPak)
+                                {
+                                    dsPhysicalFilePath = resolvedPak->Native();
+                                    dsBaseOffset = compInfo.m_offset;
+                                }
+                            }
+                        }
+                        else if (foundInArchive && !compInfo.m_isCompressed)
+                        {
+                            if (auto resolvedPak = directIO->ResolvePath(compInfo.m_archiveFilename.GetAbsolutePath()); resolvedPak)
+                            {
+                                dsPhysicalFilePath = resolvedPak->Native();
+                                dsBaseOffset = compInfo.m_offset;
+                            }
+                        }
+                        else if (!foundInArchive)
+                        {
+                            tryLooseFile();
+                        }
+                    }
+                }
+            }
+
+            if (!dsPhysicalFilePath.empty())
+            {
+                RHI::BufferInitRequest request;
+                request.m_buffer = m_rhiBuffer.get();
+                request.m_descriptor = bufferAsset.GetBufferDescriptor();
+                request.m_initialData = nullptr;
+                resultCode = m_rhiBufferPool->InitBuffer(request);
+
+                if (resultCode == RHI::ResultCode::Success)
+                {
+                    InitBufferView();
+
+                    m_bufferAsset = { &bufferAsset, AZ::Data::AssetLoadBehavior::PreLoad };
+                    m_streamFence = aznew RHI::Fence;
+                    if (m_streamFence)
+                    {
+                        m_streamFence->Init(m_rhiBufferPool->GetDeviceMask(), RHI::FenceState::Reset);
+                    }
+
+                    const DirectStorageBufferPayloadDesc& payload = bufferAsset.GetDirectStoragePayload();
+                    RHI::BufferStreamRequest dsRequest;
+                    dsRequest.m_buffer = m_rhiBuffer.get();
+                    dsRequest.m_fenceToSignal = m_streamFence.get();
+                    dsRequest.m_byteCount = bufferAsset.GetBufferDescriptor().m_byteCount;
+                    dsRequest.m_directStorageSource.m_filePath = AZStd::move(dsPhysicalFilePath);
+                    dsRequest.m_directStorageSource.m_chunks.reserve(payload.m_chunks.size());
+
+                    for (const DirectStorageBufferChunkDesc& srcChunk : payload.m_chunks)
+                    {
+                        RHI::BufferDirectStorageChunk dstChunk;
+                        dstChunk.m_bufferOffset = srcChunk.m_bufferOffset;
+                        dstChunk.m_fileOffset = srcChunk.m_fileOffset + dsBaseOffset;
+                        dstChunk.m_compressedSize = srcChunk.m_compressedSize;
+                        dstChunk.m_uncompressedSize = srcChunk.m_uncompressedSize;
+                        dstChunk.m_compressionFormat = static_cast<RHI::BufferCompressionFormat>(srcChunk.m_compressionFormat);
+                        dsRequest.m_directStorageSource.m_chunks.push_back(dstChunk);
+                    }
+
+                    if (m_rhiBufferPool->StreamBuffer(dsRequest) == RHI::ResultCode::Success)
+                    {
+                        if (m_streamFence)
+                        {
+                            auto deviceCount{ RHI::RHISystemInterface::Get()->GetDeviceCount() };
+                            auto deviceMask{ m_streamFence->GetDeviceMask() };
+                            m_initialUploadCount = az_popcnt_u32(AZStd::to_underlying(deviceMask) & ((1 << deviceCount) - 1));
+
+                            for (auto deviceIndex{ 0 }; deviceIndex < deviceCount; ++deviceIndex)
+                            {
+                                if (m_streamFence->IsDeviceSet(deviceIndex))
+                                {
+                                    m_streamFence->GetDeviceFence(deviceIndex)->WaitOnCpuAsync([this]()
+                                    {
+                                        if (--m_initialUploadCount == 0)
+                                        {
+                                            AZStd::lock_guard<AZStd::mutex> lock(m_pendingUploadMutex);
+                                            m_bufferAsset.Reset();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        m_rhiBuffer->SetName(Name(bufferAsset.GetName()));
+                        if (RHI::CheckBitsAny(m_rhiBuffer->GetDescriptor().m_bindFlags,
+                            RHI::BufferBindFlags::ShaderWrite | RHI::BufferBindFlags::CopyWrite | RHI::BufferBindFlags::DynamicInputAssembly))
+                        {
+                            m_attachmentId = Name(bufferAsset.GetName() + "_" + bufferAsset.GetId().m_guid.ToString<AZStd::string>(false, false));
+                        }
+                        return RHI::ResultCode::Success;
+                    }
+
+                    // Fallback to CPU decompression + AsyncUploadQueue using the already initialized m_rhiBuffer
+                    if (bufferAsset.GetBuffer().size() > 0)
+                    {
+                        RHI::BufferStreamRequest fallbackRequest;
+                        fallbackRequest.m_buffer = m_rhiBuffer.get();
+                        fallbackRequest.m_fenceToSignal = m_streamFence.get();
+                        fallbackRequest.m_byteCount = bufferAsset.GetBufferDescriptor().m_byteCount;
+                        fallbackRequest.m_sourceData = bufferAsset.GetBuffer().data();
+                        resultCode = m_rhiBufferPool->StreamBuffer(fallbackRequest);
+                        if (resultCode != RHI::ResultCode::Success)
+                        {
+                            return resultCode;
+                        }
+                        if (m_streamFence)
+                        {
+                            auto deviceCount{ RHI::RHISystemInterface::Get()->GetDeviceCount() };
+                            auto deviceMask{ m_streamFence->GetDeviceMask() };
+                            m_initialUploadCount = az_popcnt_u32(AZStd::to_underlying(deviceMask) & ((1 << deviceCount) - 1));
+                            for (auto deviceIndex{ 0 }; deviceIndex < deviceCount; ++deviceIndex)
+                            {
+                                if (m_streamFence->IsDeviceSet(deviceIndex))
+                                {
+                                    m_streamFence->GetDeviceFence(deviceIndex)->WaitOnCpuAsync([this]()
+                                    {
+                                        if (--m_initialUploadCount == 0)
+                                        {
+                                            AZStd::lock_guard<AZStd::mutex> lock(m_pendingUploadMutex);
+                                            m_bufferAsset.Reset();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        m_rhiBuffer->SetName(Name(bufferAsset.GetName()));
+                        if (RHI::CheckBitsAny(m_rhiBuffer->GetDescriptor().m_bindFlags,
+                            RHI::BufferBindFlags::ShaderWrite | RHI::BufferBindFlags::CopyWrite | RHI::BufferBindFlags::DynamicInputAssembly))
+                        {
+                            m_attachmentId = Name(bufferAsset.GetName() + "_" + bufferAsset.GetId().m_guid.ToString<AZStd::string>(false, false));
+                        }
+                        return RHI::ResultCode::Success;
+                    }
+                    return RHI::ResultCode::Fail;
+                }
+
+                AZ_Error("Buffer", false, "Buffer::Init() failed to initialize RHI buffer. Error code: %d", static_cast<uint32_t>(resultCode));
+                return resultCode;
+            }
 
             bool initWithData = (bufferAsset.GetBuffer().size() > 0 && bufferAsset.GetBuffer().size() <= MinStreamSize);
 

@@ -365,6 +365,11 @@ namespace AZ
             }
 
             Buffer& buffer = static_cast<Buffer&>(resourceBase);
+            if (buffer.GetDirectStorageFenceValue() > 0)
+            {
+                GetDevice().GetDirectStorageQueue().WaitForUpload(buffer.GetDirectStorageFenceValue());
+                buffer.SetDirectStorageFenceValue(0);
+            }
             m_allocator.DeAllocate(buffer.m_memoryView);
             buffer.m_memoryView = {};
             buffer.m_initialAttachmentState = D3D12_RESOURCE_STATE_COMMON;            
@@ -439,8 +444,29 @@ namespace AZ
 
         RHI::ResultCode BufferPool::StreamBufferInternal(const RHI::DeviceBufferStreamRequest& request)
         {
+            if (request.m_directStorageSource.IsValid() && SupportDirectStorageInternal())
+            {
+                const uint64_t dsFenceValue = GetDevice().GetDirectStorageQueue().QueueBufferUpload(request);
+                if (dsFenceValue != 0)
+                {
+                    static_cast<Buffer&>(*request.m_buffer).SetDirectStorageFenceValue(dsFenceValue);
+                    return RHI::ResultCode::Success;
+                }
+            }
+
+            if (!request.m_sourceData)
+            {
+                return RHI::ResultCode::Fail;
+            }
+
             GetDevice().GetAsyncUploadQueue().QueueUpload(request);
             return RHI::ResultCode::Success;
+        }
+
+        bool BufferPool::SupportDirectStorageInternal() const
+        {
+            return GetDescriptor().m_heapMemoryLevel == RHI::HeapMemoryLevel::Device &&
+                GetDevice().GetDirectStorageQueue().IsInitialized();
         }
 
         void BufferPool::ComputeFragmentation() const
