@@ -87,6 +87,8 @@ namespace AZ
             
             void SetUploadFenceValue(uint64_t fenceValue);
             uint64_t GetUploadFenceValue() const;
+            void SetDirectStorageFenceValue(uint64_t fenceValue);
+            uint64_t GetDirectStorageFenceValue() const;
 
             // Describes the state of a subresource by index.
             struct SubresourceAttachmentState
@@ -178,6 +180,7 @@ namespace AZ
 
             // The queue fence value of latest async upload request 
             uint64_t m_uploadFenceValue = 0;
+            uint64_t m_directStorageFenceValue = 0;
 
             // The initial state for the graph compiler to use when compiling the resource transition chain.
             RHI::ImageProperty<D3D12_RESOURCE_STATES> m_attachmentState;

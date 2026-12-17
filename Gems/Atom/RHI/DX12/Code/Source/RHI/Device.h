@@ -18,6 +18,9 @@
 #include <RHI/ReleaseQueue.h>
 #include <RHI/StagingMemoryAllocator.h>
 #include <RHI/AsyncUploadQueue.h>
+#if defined(AZ_PLATFORM_WINDOWS)
+#include <RHI/DirectStorageQueue_Windows.h>
+#endif
 #include <RHI/Image.h>
 #include <RHI/Sampler.h>
 #include <Atom/RHI/ThreadLocalContext.h>
@@ -148,6 +151,10 @@ namespace AZ
             DescriptorContext& GetDescriptorContext();
 
             AsyncUploadQueue& GetAsyncUploadQueue();
+#if defined(AZ_PLATFORM_WINDOWS)
+            DirectStorageQueue& GetDirectStorageQueue() { return m_directStorageQueue; }
+            const DirectStorageQueue& GetDirectStorageQueue() const { return m_directStorageQueue; }
+#endif
 
             bool IsAftermathInitialized() const;
 
@@ -226,6 +233,10 @@ namespace AZ
             CommandQueueContext m_commandQueueContext;
 
             AsyncUploadQueue m_asyncUploadQueue;
+
+#if defined(AZ_PLATFORM_WINDOWS)
+            DirectStorageQueue m_directStorageQueue;
+#endif
 
             static const uint32_t SamplerCacheCapacity = 500;
             RHI::ObjectCache<Sampler> m_samplerCache;

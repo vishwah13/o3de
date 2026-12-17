@@ -219,6 +219,7 @@ namespace AZ::RHI
             expandRequest.m_mipSlices = request.m_mipSlices;
             expandRequest.m_waitForUpload = request.m_waitForUpload;
             expandRequest.m_completeCallback = completeCallback;
+            expandRequest.m_directStorageSource = request.m_directStorageSource;
 
             return deviceStreamingImagePool->ExpandImage(expandRequest);
         });
@@ -299,6 +300,20 @@ namespace AZ::RHI
             supportsTiledImage &= deviceStreamingImagePool->SupportTiledImage();
         });
         return supportsTiledImage;
+    }
+
+    bool StreamingImagePool::SupportDirectStorage() const
+    {
+        if (m_deviceObjects.empty())
+        {
+            return false;
+        }
+        bool supportsDirectStorage{true};
+        IterateObjects<DeviceStreamingImagePool>([&supportsDirectStorage]([[maybe_unused]] auto deviceIndex, auto deviceStreamingImagePool)
+        {
+            supportsDirectStorage &= deviceStreamingImagePool->SupportDirectStorage();
+        });
+        return supportsDirectStorage;
     }
 
     void StreamingImagePool::Shutdown()

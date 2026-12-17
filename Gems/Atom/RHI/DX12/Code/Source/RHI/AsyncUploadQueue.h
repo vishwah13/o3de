@@ -60,6 +60,9 @@ namespace AZ
             // Queue a wait command
             void QueueWaitFence(const Fence& fence, uint64_t fenceValue);
 
+            uint64_t SignalTileMappingFence();
+            ID3D12Fence* GetUploadFence() const { return m_uploadFence.Get(); }
+
             bool IsUploadFinished(uint64_t fenceValue);
             void WaitForUpload(uint64_t fenceValue);
 

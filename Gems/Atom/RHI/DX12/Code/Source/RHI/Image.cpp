@@ -224,6 +224,17 @@ namespace AZ
             return m_uploadFenceValue;
         }
 
+        void Image::SetDirectStorageFenceValue(uint64_t fenceValue)
+        {
+            AZ_Assert(fenceValue >= m_directStorageFenceValue, "New DirectStorage fence value should not regress");
+            m_directStorageFenceValue = fenceValue;
+        }
+
+        uint64_t Image::GetDirectStorageFenceValue() const
+        {
+            return m_directStorageFenceValue;
+        }
+
         uint32_t Image::GetStreamedMipLevel() const
         {
             return m_streamedMipLevel;

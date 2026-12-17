@@ -44,6 +44,9 @@ namespace AZ
 
             //! Ends construction of the current mip level. This must be called after adding all sub images.
             void EndMip();
+
+            //! Attaches a DirectStorage sidecar payload and clears inline CPU pixel storage.
+            void SetDirectStoragePayload(DirectStoragePayloadDesc&& payload);
             
             //! Finalizes and assigns ownership of the asset to result, if successful.
             //! Otherwise false is returned and result is left untouched.

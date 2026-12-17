@@ -68,6 +68,7 @@ ly_add_target(
             3rdParty::TIFF
             3rdParty::ISPCTexComp
             3rdParty::OpenEXR
+            3rdParty::zstd
             AZ::AzFramework
             AZ::AzToolsFramework
             AZ::AzQtComponents

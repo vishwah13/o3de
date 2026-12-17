@@ -595,7 +595,10 @@ namespace AZ
             WaitFinishUploading(image);
 
             const uint32_t residentMipLevelBefore = image.GetResidentMipLevel();
-            const uint32_t residentMipLevelAfter = residentMipLevelBefore - static_cast<uint32_t>(request.m_mipSlices.size());
+            const size_t mipCount = !request.m_mipSlices.empty()
+                ? request.m_mipSlices.size()
+                : static_cast<size_t>(request.m_directStorageSource.m_mipSliceCount);
+            const uint32_t residentMipLevelAfter = residentMipLevelBefore - static_cast<uint32_t>(mipCount);
 
             if (image.IsTiled())
             {
@@ -608,13 +611,44 @@ namespace AZ
             {
                 Image& dxImage = static_cast<Image&>(*request.m_image);
                 dxImage.FinalizeAsyncUpload(residentMipLevelAfter);
-                request.m_completeCallback();
+                if (request.m_completeCallback)
+                {
+                    request.m_completeCallback();
+                }
                 GetResolver()->AddImageTransitionBarrier(dxImage, residentMipLevelBefore, residentMipLevelAfter);
                 
 #if AZ_RHI_DX12_DEBUG_STREAMINGIMAGEPOOL
                 AZ_TracePrintf("DX12 StreamingImagePool", "Image upload complete [%s]\n", request.m_image->GetName().GetCStr());
 #endif
             };
+
+            auto& dsQueue = GetDevice().GetDirectStorageQueue();
+            if (request.m_directStorageSource.IsValid() && dsQueue.IsInitialized())
+            {
+                ID3D12Fence* tileFence = nullptr;
+                uint64_t tileFenceValue = 0;
+                if (image.IsTiled())
+                {
+                    tileFenceValue = GetDevice().GetAsyncUploadQueue().SignalTileMappingFence();
+                    tileFence = GetDevice().GetAsyncUploadQueue().GetUploadFence();
+                }
+
+                const uint64_t dsFenceValue = dsQueue.QueueUpload(newRequest, residentMipLevelBefore, tileFence, tileFenceValue);
+                if (dsFenceValue != 0)
+                {
+                    image.SetDirectStorageFenceValue(dsFenceValue);
+                    return RHI::ResultCode::Success;
+                }
+            }
+
+            if (request.m_mipSlices.empty())
+            {
+                if (image.IsTiled())
+                {
+                    DeAllocateStandardImageTiles(image, RHI::Interval{ residentMipLevelAfter, residentMipLevelBefore });
+                }
+                return RHI::ResultCode::Fail;
+            }
 
             GetDevice().GetAsyncUploadQueue().QueueUpload(newRequest, residentMipLevelBefore);
 
@@ -685,9 +719,15 @@ namespace AZ
             return m_enableTileResource;
         }
 
+        bool StreamingImagePool::SupportDirectStorageInternal() const
+        {
+            return GetDevice().GetDirectStorageQueue().IsInitialized();
+        }
+
         void StreamingImagePool::WaitFinishUploading(const Image& image)
         {
             GetDevice().GetAsyncUploadQueue().WaitForUpload(image.GetUploadFenceValue());
+            GetDevice().GetDirectStorageQueue().WaitForUpload(image.GetDirectStorageFenceValue());
         }
     }
 }

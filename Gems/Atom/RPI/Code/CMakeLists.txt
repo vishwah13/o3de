@@ -44,6 +44,7 @@ ly_add_target(
             AZ::AzCore
             AZ::AzFramework
             3rdParty::meshoptimizer
+            3rdParty::zstd
         PUBLIC
             AZ::AtomCore
             Gem::Atom_RHI.Public

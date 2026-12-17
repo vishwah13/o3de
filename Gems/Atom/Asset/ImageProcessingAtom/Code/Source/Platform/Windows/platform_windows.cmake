@@ -6,3 +6,15 @@
 #
 #
 
+find_package(DirectStorage QUIET)
+if(DirectStorage_FOUND)
+    set(LY_BUILD_DEPENDENCIES
+        PRIVATE
+            3rdParty::DirectStorage
+    )
+    set(LY_COMPILE_DEFINITIONS
+        PRIVATE
+            AZ_DX12_USE_DIRECTSTORAGE=1
+    )
+endif()
+

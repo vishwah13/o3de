@@ -16,6 +16,7 @@
 #include <Atom/RHI/StreamingImagePool.h>
 
 #include <AzCore/std/containers/span.h>
+#include <AzCore/std/parallel/mutex.h>
 
 #include <AzCore/Asset/AssetCommon.h>
 
@@ -24,6 +25,41 @@ namespace AZ
     namespace RPI
     {
         class ImageMipChainAssetTester;
+
+        //! Describes a single contiguous strip inside a DirectStorage .dsmip sidecar file.
+        struct ATOM_RPI_REFLECT_API DirectStorageChunkDesc
+        {
+            AZ_TYPE_INFO(DirectStorageChunkDesc, "{91D8D80E-0A9F-4B54-8F29-6B4C6D241C01}");
+            static void Reflect(AZ::ReflectContext* context);
+
+            uint16_t m_mipSlice = 0;
+            uint16_t m_arraySlice = 0;
+            uint16_t m_depthSlice = 0;
+            uint32_t m_topTexel = 0;
+            uint32_t m_bottomTexel = 0;
+            uint32_t m_startRow = 0;
+            uint32_t m_rowCount = 0;
+            uint64_t m_fileOffset = 0;
+            uint32_t m_compressedSize = 0;
+            uint32_t m_uncompressedSize = 0;
+            uint32_t m_rowPitch = 0;
+            uint8_t m_compressionFormat = 0; // Maps to RHI::StreamingImageCompressionFormat
+        };
+
+        //! Metadata referencing an external DirectStorage 1.4 (.dsmip) sidecar payload.
+        struct ATOM_RPI_REFLECT_API DirectStoragePayloadDesc
+        {
+            AZ_TYPE_INFO(DirectStoragePayloadDesc, "{B6745F53-0D7F-4D53-9C4D-5F1545E73C02}");
+            static void Reflect(AZ::ReflectContext* context);
+
+            uint32_t m_sidecarSubId = 0;
+            AZStd::vector<DirectStorageChunkDesc> m_chunks;
+
+            bool IsValid() const
+            {
+                return m_sidecarSubId != 0 && !m_chunks.empty();
+            }
+        };
 
         //! A container of packed image data.
         //! This asset is designed to represent image data located on disk. It may contain multiple mip levels, each with an
@@ -48,6 +84,18 @@ namespace AZ
             static constexpr const char* DisplayName{ "ImageMipChain" };
             static constexpr const char* Group{ "Image" };
             static constexpr const char* Extension{ "imagemipchain" };
+            static constexpr const char* DirectStorageExtension{ "dsmip" };
+            static constexpr uint32_t DirectStorageSubIdFlag{ 0x01000000u };
+
+            static constexpr uint32_t MakeDirectStorageSubId(uint32_t mipChainSubId)
+            {
+                return mipChainSubId | DirectStorageSubIdFlag;
+            }
+
+            static AZ::Data::AssetType GetDirectStorageBlobAssetType()
+            {
+                return AZ::Data::AssetType("{7D44B6E1-4F3A-4C7D-9B2E-1B0D14E5A901}");
+            }
 
             using Allocator = ImageMipChainAssetAllocator_for_std_t;
 
@@ -84,6 +132,15 @@ namespace AZ
             //! Returns the total size of pixel data across all mips in this chain. 
             size_t GetImageDataSize() const;
 
+            //! Returns true if pixel data is stored in an external DirectStorage .dsmip sidecar blob.
+            bool HasDirectStoragePayload() const;
+
+            //! Returns the DirectStorage sidecar payload descriptor.
+            const DirectStoragePayloadDesc& GetDirectStoragePayload() const;
+
+            //! Ensures CPU-side m_imageData and mip slices are populated (decompressing from .dsmip on CPU if needed).
+            bool EnsureCpuImageDataLoaded() const;
+
         protected:
             // AssetData overrides...
             bool HandleAutoReload() override { return false; }
@@ -119,6 +176,11 @@ namespace AZ
 
             // [Serialized] Flat image data interpreted by m_subImages.
             AZStd::vector<uint8_t, Allocator> m_imageData;
+
+            // [Serialized] Optional DirectStorage sidecar payload metadata.
+            DirectStoragePayloadDesc m_directStoragePayload;
+
+            mutable AZStd::mutex m_cpuLoadMutex;
         };
 
         class ATOM_RPI_REFLECT_API ImageMipChainAssetHandler final

@@ -48,7 +48,17 @@ namespace AZ::RHI
                 return false;
             }
 
-            if (expandRequest.m_image->GetResidentMipLevel() < expandRequest.m_mipSlices.size())
+            const size_t mipCount = !expandRequest.m_mipSlices.empty()
+                ? expandRequest.m_mipSlices.size()
+                : static_cast<size_t>(expandRequest.m_directStorageSource.m_mipSliceCount);
+
+            if (mipCount == 0)
+            {
+                AZ_Error("DeviceStreamingImagePool", false, "Expand request contains neither CPU mip slices nor a DirectStorage source.");
+                return false;
+            }
+
+            if (expandRequest.m_image->GetResidentMipLevel() < mipCount)
             {
                 AZ_Error("DeviceStreamingImagePool", false, "Attempted to expand image more than the number of mips available.");
                 return false;
@@ -122,10 +132,14 @@ namespace AZ::RHI
             return ResultCode::InvalidArgument;
         }
 
+        const size_t mipCount = !request.m_mipSlices.empty()
+            ? request.m_mipSlices.size()
+            : static_cast<size_t>(request.m_directStorageSource.m_mipSliceCount);
+
         const ResultCode resultCode = ExpandImageInternal(request);
         if (resultCode == ResultCode::Success)
         {
-            request.m_image->m_residentMipLevel -= static_cast<uint32_t>(request.m_mipSlices.size());
+            request.m_image->m_residentMipLevel -= static_cast<uint32_t>(mipCount);
         }
         return resultCode;
     }
@@ -183,6 +197,11 @@ namespace AZ::RHI
         return SupportTiledImageInternal();
     }
 
+    bool DeviceStreamingImagePool::SupportDirectStorage() const
+    {
+        return SupportDirectStorageInternal();
+    }
+
     ResultCode DeviceStreamingImagePool::InitInternal(Device&, const StreamingImagePoolDescriptor&)
     {
         return ResultCode::Success;
@@ -209,6 +228,11 @@ namespace AZ::RHI
     }
 
     bool DeviceStreamingImagePool::SupportTiledImageInternal() const
+    {
+        return false;
+    }
+
+    bool DeviceStreamingImagePool::SupportDirectStorageInternal() const
     {
         return false;
     }

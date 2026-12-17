@@ -6,6 +6,8 @@
 #
 #
 
+find_package(DirectStorage QUIET)
+
 set(LY_BUILD_DEPENDENCIES
     PRIVATE
         d3d12
@@ -13,3 +15,14 @@ set(LY_BUILD_DEPENDENCIES
         dxguid
         version.lib
 )
+
+if(DirectStorage_FOUND)
+    list(APPEND LY_BUILD_DEPENDENCIES
+        PUBLIC
+            3rdParty::DirectStorage
+    )
+    set(LY_COMPILE_DEFINITIONS
+        PUBLIC
+            AZ_DX12_USE_DIRECTSTORAGE=1
+    )
+endif()

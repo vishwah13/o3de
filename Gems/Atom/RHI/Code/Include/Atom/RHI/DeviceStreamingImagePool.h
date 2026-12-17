@@ -12,6 +12,8 @@
 #include <Atom/RHI/DeviceImagePoolBase.h>
 
 #include <AzCore/std/containers/span.h>
+#include <AzCore/std/containers/vector.h>
+#include <AzCore/std/string/string.h>
 
 namespace AZ::RHI
 {
@@ -35,6 +37,42 @@ namespace AZ::RHI
     };
         
     using CompleteCallback = AZStd::function<void()>;
+
+    //! Compression codec used by a DirectStorage streaming chunk.
+    enum class StreamingImageCompressionFormat : uint8_t
+    {
+        None = 0,
+        Zstd = 1
+    };
+
+    //! Describes one contiguous compressed or uncompressed byte range in a file
+    //! targeting a texture strip inside a subresource.
+    struct StreamingImageDirectStorageChunk
+    {
+        uint16_t m_mipSlice = 0; // Local to the mip chain (0 == highest detail mip in this request)
+        uint16_t m_arraySlice = 0;
+        uint16_t m_depthSlice = 0;
+        uint32_t m_topTexel = 0;
+        uint32_t m_bottomTexel = 0;
+        uint64_t m_fileOffset = 0;
+        uint32_t m_compressedSize = 0;
+        uint32_t m_uncompressedSize = 0;
+        uint32_t m_rowPitch = 0;
+        StreamingImageCompressionFormat m_compressionFormat = StreamingImageCompressionFormat::None;
+    };
+
+    //! Describes file-to-GPU DirectStorage sources for expanding a streaming image.
+    struct StreamingImageDirectStorageSource
+    {
+        AZStd::string m_filePath;
+        uint16_t m_mipSliceCount = 0;
+        AZStd::vector<StreamingImageDirectStorageChunk> m_chunks;
+
+        bool IsValid() const
+        {
+            return !m_filePath.empty() && m_mipSliceCount > 0 && !m_chunks.empty();
+        }
+    };
 
     //! A structure used as an argument to DeviceStreamingImagePool::InitImage.
     struct DeviceStreamingImageInitRequest
@@ -79,6 +117,10 @@ namespace AZ::RHI
             
         /// A function to call when the upload is complete. It will be called instantly if m_waitForUpload was set to true.
         CompleteCallback m_completeCallback;
+
+        //! Optional DirectStorage file-backed source. When valid and supported by the pool backend,
+        //! the backend may stream subresource strips directly from file into GPU memory without CPU staging.
+        StreamingImageDirectStorageSource m_directStorageSource;
     };
 
     using DeviceStreamingImageExpandRequest = StreamingImageExpandRequestTemplate<DeviceImage>;
@@ -125,6 +167,9 @@ namespace AZ::RHI
         //! Return if it supports tiled image feature
         bool SupportTiledImage() const;
 
+        //! Returns true if the backend pool supports file-backed DirectStorage uploads.
+        bool SupportDirectStorage() const;
+
     protected:
         DeviceStreamingImagePool() = default;
 
@@ -157,6 +202,9 @@ namespace AZ::RHI
                         
         // Return if it supports tiled image feature
         virtual bool SupportTiledImageInternal() const;
+
+        // Returns true if the backend supports file-backed DirectStorage uploads.
+        virtual bool SupportDirectStorageInternal() const;
 
         //////////////////////////////////////////////////////////////////////////
 

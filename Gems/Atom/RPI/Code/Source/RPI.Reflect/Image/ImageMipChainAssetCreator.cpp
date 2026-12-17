@@ -125,6 +125,23 @@ namespace AZ
             m_arraySlicesCompleted = 0;
         }
 
+        void ImageMipChainAssetCreator::SetDirectStoragePayload(DirectStoragePayloadDesc&& payload)
+        {
+            if (!ValidateIsReady())
+            {
+                return;
+            }
+
+            if (payload.IsValid() && !m_asset->m_subImageDataOffsets.empty())
+            {
+                // Preserve the total uncompressed byte size sentinel before dropping CPU pixel storage.
+                m_asset->m_subImageDataOffsets.back() = m_asset->m_imageData.size();
+                m_asset->m_directStoragePayload = AZStd::move(payload);
+                m_asset->m_imageData.clear();
+                m_asset->m_imageData.shrink_to_fit();
+            }
+        }
+
         bool ImageMipChainAssetCreator::End(Data::Asset<ImageMipChainAsset>& result)
         {
             if (!ValidateIsReady())
@@ -145,8 +162,11 @@ namespace AZ
                 return false;
             }
 
-            // Assign the last offset (the sentinel value) to be the size of the full image data.
-            m_asset->m_subImageDataOffsets.back() = m_asset->m_imageData.size();
+            if (!m_asset->m_imageData.empty() || !m_asset->m_directStoragePayload.IsValid())
+            {
+                // Assign the last offset (the sentinel value) to be the size of the full image data.
+                m_asset->m_subImageDataOffsets.back() = m_asset->m_imageData.size();
+            }
 
             m_asset->Init();
             m_asset->SetReady();

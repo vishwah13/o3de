@@ -549,5 +549,20 @@ namespace AZ
                 dx12CommandQueue->Wait(fence.Get(), fenceValue);
             });
         }
+
+        uint64_t AsyncUploadQueue::SignalTileMappingFence()
+        {
+            uint64_t fenceValue = 0;
+            {
+                AZStd::lock_guard<AZStd::mutex> lock(m_callbackMutex);
+                fenceValue = m_uploadFence.Increment();
+            }
+            m_copyQueue->QueueCommand([this, fenceValue](void* commandQueue)
+            {
+                ID3D12CommandQueue* dx12CommandQueue = static_cast<ID3D12CommandQueue*>(commandQueue);
+                dx12CommandQueue->Signal(m_uploadFence.Get(), fenceValue);
+            });
+            return fenceValue;
+        }
     }
 }

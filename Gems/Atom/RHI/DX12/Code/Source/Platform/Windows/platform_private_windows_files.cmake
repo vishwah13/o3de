@@ -13,6 +13,8 @@ set(FILES
     RHI/Device_Platform.h
     RHI/Device_Windows.cpp
     RHI/Device_Windows.h
+    RHI/DirectStorageQueue_Windows.cpp
+    RHI/DirectStorageQueue_Windows.h
     RHI/PhysicalDevice_Platform.h
     RHI/PhysicalDevice_Windows.cpp
     RHI/PhysicalDevice_Windows.h

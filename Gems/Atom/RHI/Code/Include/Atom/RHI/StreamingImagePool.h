@@ -117,6 +117,9 @@ namespace AZ
             //! Return if it supports tiled image feature
             bool SupportTiledImage() const;
 
+            //! Returns true if all active device pools support file-backed DirectStorage uploads.
+            bool SupportDirectStorage() const;
+
             void Shutdown() override final;
 
         private:

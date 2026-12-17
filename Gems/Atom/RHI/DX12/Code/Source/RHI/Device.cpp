@@ -145,6 +145,8 @@ namespace AZ
 
             m_asyncUploadQueue.Init(*this, AsyncUploadQueue::Descriptor(platLimitsDesc->m_platformDefaultValues.m_asyncQueueStagingBufferSizeInBytes));
 
+            m_directStorageQueue.Init(*this);
+
             m_samplerCache.SetCapacity(SamplerCacheCapacity);
 
             return RHI::ResultCode::Success;
@@ -156,6 +158,7 @@ namespace AZ
             // refcount reaches 0 before shutdown.
             m_samplerCache.Clear();
             m_commandListAllocator.Shutdown();
+            m_directStorageQueue.Shutdown();
             m_asyncUploadQueue.Shutdown();
             m_commandQueueContext.Shutdown();
         }

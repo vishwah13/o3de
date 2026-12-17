@@ -17,6 +17,11 @@
 
 #include <AtomCore/Instance/InstanceDatabase.h>
 
+#include <AzCore/Asset/AssetManagerBus.h>
+#include <AzCore/IO/CompressionBus.h>
+#include <AzCore/IO/FileIO.h>
+#include <AzCore/IO/Path/Path.h>
+
 // Enable this define to debug output streaming image initialization and expanding process.
 //#define AZ_RPI_STREAMING_IMAGE_DEBUG_LOG
 
@@ -497,6 +502,122 @@ namespace AZ
         {
             if (const Data::Asset<ImageMipChainAsset>& mipChainAsset = m_mipChains[mipChainIndex])
             {
+                if (m_rhiPool->SupportDirectStorage() && mipChainAsset->HasDirectStoragePayload())
+                {
+                    const DirectStoragePayloadDesc& payload = mipChainAsset->GetDirectStoragePayload();
+                    const Data::AssetId sidecarAssetId(mipChainAsset.GetId().m_guid, payload.m_sidecarSubId);
+
+                    AZStd::string sidecarRelPath;
+                    Data::AssetCatalogRequestBus::BroadcastResult(
+                        sidecarRelPath, &Data::AssetCatalogRequests::GetAssetPathById, sidecarAssetId);
+
+                    if (sidecarRelPath.empty())
+                    {
+                        Data::AssetCatalogRequestBus::BroadcastResult(
+                            sidecarRelPath, &Data::AssetCatalogRequests::GetAssetPathById, mipChainAsset.GetId());
+                        if (!sidecarRelPath.empty())
+                        {
+                            AZ::IO::Path path(sidecarRelPath);
+                            path.ReplaceExtension(ImageMipChainAsset::DirectStorageExtension);
+                            sidecarRelPath = path.Native();
+                        }
+                    }
+
+                    if (!sidecarRelPath.empty())
+                    {
+                        const AZ::IO::FixedMaxPath productsPath = AZ::IO::FixedMaxPath("@products@") / sidecarRelPath;
+                        auto* directIO = AZ::IO::FileIOBase::GetDirectInstance();
+
+                        bool foundInArchive = false;
+                        AZ::IO::CompressionInfo compInfo;
+                        AZ::IO::CompressionBus::Broadcast(
+                            &AZ::IO::CompressionBus::Events::FindCompressionInfo,
+                            foundInArchive,
+                            compInfo,
+                            AZ::IO::PathView(productsPath));
+
+                        AZStd::string physicalFilePath;
+                        uint64_t baseOffset = 0;
+
+                        if (directIO)
+                        {
+                            auto tryLooseFile = [&]() -> bool
+                            {
+                                if (auto resolved = directIO->ResolvePath(productsPath); resolved && directIO->Exists(resolved->c_str()))
+                                {
+                                    physicalFilePath = resolved->Native();
+                                    baseOffset = 0;
+                                    return true;
+                                }
+                                return false;
+                            };
+
+                            if (foundInArchive && compInfo.m_conflictResolution == AZ::IO::ConflictResolution::PreferFile)
+                            {
+                                if (!tryLooseFile() && !compInfo.m_isCompressed)
+                                {
+                                    if (auto resolvedPak = directIO->ResolvePath(compInfo.m_archiveFilename.GetAbsolutePath()); resolvedPak)
+                                    {
+                                        physicalFilePath = resolvedPak->Native();
+                                        baseOffset = compInfo.m_offset;
+                                    }
+                                }
+                            }
+                            else if (foundInArchive && !compInfo.m_isCompressed)
+                            {
+                                if (auto resolvedPak = directIO->ResolvePath(compInfo.m_archiveFilename.GetAbsolutePath()); resolvedPak)
+                                {
+                                    physicalFilePath = resolvedPak->Native();
+                                    baseOffset = compInfo.m_offset;
+                                }
+                            }
+                            else if (!foundInArchive)
+                            {
+                                tryLooseFile();
+                            }
+                        }
+
+                        if (!physicalFilePath.empty())
+                        {
+                            RHI::StreamingImageExpandRequest dsRequest;
+                            dsRequest.m_image = GetRHIImage();
+                            dsRequest.m_directStorageSource.m_filePath = AZStd::move(physicalFilePath);
+                            dsRequest.m_directStorageSource.m_mipSliceCount = mipChainAsset->GetMipLevelCount();
+                            dsRequest.m_directStorageSource.m_chunks.reserve(payload.m_chunks.size());
+
+                            for (const DirectStorageChunkDesc& srcChunk : payload.m_chunks)
+                            {
+                                RHI::StreamingImageDirectStorageChunk dstChunk;
+                                dstChunk.m_mipSlice = srcChunk.m_mipSlice;
+                                dstChunk.m_arraySlice = srcChunk.m_arraySlice;
+                                dstChunk.m_depthSlice = srcChunk.m_depthSlice;
+                                dstChunk.m_topTexel = srcChunk.m_topTexel;
+                                dstChunk.m_bottomTexel = srcChunk.m_bottomTexel;
+                                dstChunk.m_fileOffset = srcChunk.m_fileOffset + baseOffset;
+                                dstChunk.m_compressedSize = srcChunk.m_compressedSize;
+                                dstChunk.m_uncompressedSize = srcChunk.m_uncompressedSize;
+                                dstChunk.m_rowPitch = srcChunk.m_rowPitch;
+                                dstChunk.m_compressionFormat = static_cast<RHI::StreamingImageCompressionFormat>(srcChunk.m_compressionFormat);
+                                dsRequest.m_directStorageSource.m_chunks.push_back(dstChunk);
+                            }
+
+                            dsRequest.m_completeCallback = [uploadEventId = m_uploadEventId, mipChainIndex, mipChainAsset]()
+                            {
+                                AZ_UNUSED(mipChainAsset);
+                                StreamingImageUploadNotificationBus::Event(
+                                    uploadEventId, &StreamingImageUploadNotifications::OnMipChainUploaded, mipChainIndex);
+                            };
+
+                            if (m_rhiPool->ExpandImage(dsRequest) == RHI::ResultCode::Success)
+                            {
+                                return RHI::ResultCode::Success;
+                            }
+                        }
+                    }
+                }
+
+                // Fallback path (non-DX12, compressed .pak archive, or legacy v1 asset)
+                mipChainAsset->EnsureCpuImageDataLoaded();
                 const auto& mipSlices = mipChainAsset->GetMipSlices();
 
                 RHI::StreamingImageExpandRequest request;

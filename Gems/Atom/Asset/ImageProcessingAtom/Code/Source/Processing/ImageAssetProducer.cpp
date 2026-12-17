@@ -21,7 +21,17 @@
 #include <Atom/RPI.Reflect/Image/ImageAsset.h>
 
 #include <AzCore/Asset/AssetManager.h>
+#include <AzCore/IO/Path/Path.h>
+#include <AzCore/IO/SystemFile.h>
 #include <AzCore/Serialization/Json/JsonUtils.h>
+
+#include <zstd.h>
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+#include <AzCore/PlatformIncl.h>
+#include <dstorage.h>
+#include <wrl/client.h>
+#endif
 
 #include <AzToolsFramework/API/EditorAssetSystemAPI.h>
 
@@ -270,18 +280,21 @@ namespace ImageProcessingAtom
         uint32_t arraySize = m_imageObject->HasImageFlags(EIF_Cubemap) ? 6 : 1;
         builder.Begin(chainAssetId, static_cast<uint16_t>(mipLevels), static_cast<uint16_t>(arraySize));
 
+        const RHI::Format format = Utils::PixelFormatToRHIFormat(m_imageObject->GetPixelFormat(), m_imageObject->HasImageFlags(EIF_SRGBRead));
+        size_t totalUncompressedMipBytes = 0;
+
         for (uint32_t mip = startMip; mip < startMip + mipLevels; mip++)
         {
             uint8_t* mipBuffer;
             uint32_t pitch;
             m_imageObject->GetImagePointer(mip, mipBuffer, pitch);
-            RHI::Format format = Utils::PixelFormatToRHIFormat(m_imageObject->GetPixelFormat(), m_imageObject->HasImageFlags(EIF_SRGBRead));
 
             const auto mipSize = (m_imageObject->GetDepth(0) == 1)
                 ? RHI::Size(m_imageObject->GetWidth(mip), m_imageObject->GetHeight(mip) / arraySize, 1)
                 : RHI::Size(m_imageObject->GetWidth(mip), m_imageObject->GetHeight(mip), m_imageObject->GetDepth(mip));
             RHI::DeviceImageSubresourceLayout layout = RHI::GetImageSubresourceLayout(mipSize, format);
             const auto mipSizeInBytes = layout.m_bytesPerImage * mipSize.m_depth;
+            totalUncompressedMipBytes += mipSizeInBytes * arraySize;
             builder.BeginMip(layout);
 
             for (uint32_t arrayIndex = 0; arrayIndex < arraySize; ++arrayIndex)
@@ -292,22 +305,194 @@ namespace ImageProcessingAtom
             builder.EndMip();
         }
 
+        const AZStd::string destPath = GenerateAssetFullPath(ImageAssetType::MipChain, chainAssetId.m_subId);
+        bool hasDirectStorageSidecar = false;
+        AZStd::string dsmipPath;
+        uint32_t sidecarSubId = 0;
+
+        constexpr size_t DirectStorageMinMipChainBytes = 16u * 1024u;
+        constexpr uint32_t DirectStorageStripTargetBytes = 256u * 1024u;
+        constexpr uint32_t DirectStorageRowPitchAlignment = 256u;
+
+        if (saveAsProduct && totalUncompressedMipBytes >= DirectStorageMinMipChainBytes)
+        {
+            AZ::IO::Path sidecarPathObj(destPath);
+            sidecarPathObj.ReplaceExtension(RPI::ImageMipChainAsset::DirectStorageExtension);
+            dsmipPath = sidecarPathObj.Native();
+            sidecarSubId = RPI::ImageMipChainAsset::MakeDirectStorageSubId(chainAssetId.m_subId);
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+            Microsoft::WRL::ComPtr<IDStorageCompressionCodec> dsCodec;
+            if (FAILED(DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_ZSTD, 0, IID_PPV_ARGS(&dsCodec))))
+            {
+                dsCodec.Reset();
+            }
+#endif
+
+            RPI::DirectStoragePayloadDesc dsPayload;
+            dsPayload.m_sidecarSubId = sidecarSubId;
+
+            AZStd::vector<uint8_t> dsmipBlob;
+            dsmipBlob.reserve(totalUncompressedMipBytes / 2);
+
+            AZStd::vector<uint8_t> uncompressedStrip;
+            AZStd::vector<uint8_t> compressedStrip;
+
+            bool packOk = true;
+            for (uint32_t localMip = 0; localMip < mipLevels && packOk; ++localMip)
+            {
+                const uint32_t mip = startMip + localMip;
+                uint8_t* mipBuffer = nullptr;
+                uint32_t pitch = 0;
+                m_imageObject->GetImagePointer(mip, mipBuffer, pitch);
+
+                const auto mipSize = (m_imageObject->GetDepth(0) == 1)
+                    ? RHI::Size(m_imageObject->GetWidth(mip), m_imageObject->GetHeight(mip) / arraySize, 1)
+                    : RHI::Size(m_imageObject->GetWidth(mip), m_imageObject->GetHeight(mip), m_imageObject->GetDepth(mip));
+                const RHI::DeviceImageSubresourceLayout layout = RHI::GetImageSubresourceLayout(mipSize, format);
+                const uint32_t rowPitch = RHI::AlignUp(layout.m_bytesPerRow, DirectStorageRowPitchAlignment);
+                const uint32_t rowsPerStrip = AZStd::max(1u, DirectStorageStripTargetBytes / rowPitch);
+                const uint32_t blockHeight = AZStd::max(1u, layout.m_blockElementHeight);
+
+                for (uint32_t arrayIndex = 0; arrayIndex < arraySize && packOk; ++arrayIndex)
+                {
+                    for (uint32_t depth = 0; depth < mipSize.m_depth && packOk; ++depth)
+                    {
+                        const uint8_t* slicePtr =
+                            mipBuffer + (static_cast<size_t>(arrayIndex) * mipSize.m_depth + depth) * layout.m_bytesPerImage;
+
+                        for (uint32_t startRow = 0; startRow < layout.m_rowCount; startRow += rowsPerStrip)
+                        {
+                            const uint32_t stripRows = AZStd::min(rowsPerStrip, layout.m_rowCount - startRow);
+                            const size_t uncompressedSize =
+                                (static_cast<size_t>(stripRows) - 1u) * rowPitch + layout.m_bytesPerRow;
+
+                            uncompressedStrip.assign(uncompressedSize, 0);
+                            for (uint32_t r = 0; r < stripRows; ++r)
+                            {
+                                ::memcpy(
+                                    uncompressedStrip.data() + static_cast<size_t>(r) * rowPitch,
+                                    slicePtr + static_cast<size_t>(startRow + r) * layout.m_bytesPerRow,
+                                    layout.m_bytesPerRow);
+                            }
+
+                            size_t compressedSize = 0;
+                            bool useZstd = false;
+
+#if defined(AZ_DX12_USE_DIRECTSTORAGE)
+                            if (dsCodec)
+                            {
+                                const size_t maxBound = dsCodec->CompressBufferBound(uncompressedSize);
+                                compressedStrip.resize(maxBound);
+                                if (SUCCEEDED(dsCodec->CompressBuffer(
+                                    uncompressedStrip.data(),
+                                    uncompressedSize,
+                                    DSTORAGE_COMPRESSION_DEFAULT,
+                                    compressedStrip.data(),
+                                    compressedStrip.size(),
+                                    &compressedSize)) &&
+                                    compressedSize > 0 && compressedSize < uncompressedSize)
+                                {
+                                    useZstd = true;
+                                }
+                            }
+#endif
+                            if (!useZstd)
+                            {
+                                const size_t maxBound = ZSTD_compressBound(uncompressedSize);
+                                compressedStrip.resize(maxBound);
+                                const size_t zstdRes = ZSTD_compress(
+                                    compressedStrip.data(),
+                                    compressedStrip.size(),
+                                    uncompressedStrip.data(),
+                                    uncompressedSize,
+                                    ZSTD_CLEVEL_DEFAULT);
+                                if (!ZSTD_isError(zstdRes) && zstdRes > 0 && zstdRes < uncompressedSize)
+                                {
+                                    compressedSize = zstdRes;
+                                    useZstd = true;
+                                }
+                            }
+
+                            RPI::DirectStorageChunkDesc chunk;
+                            chunk.m_mipSlice = static_cast<uint16_t>(localMip);
+                            chunk.m_arraySlice = static_cast<uint16_t>(arrayIndex);
+                            chunk.m_depthSlice = static_cast<uint16_t>(depth);
+                            chunk.m_topTexel = startRow * blockHeight;
+                            chunk.m_bottomTexel = AZStd::min(mipSize.m_height, (startRow + stripRows) * blockHeight);
+                            chunk.m_startRow = startRow;
+                            chunk.m_rowCount = stripRows;
+                            chunk.m_fileOffset = dsmipBlob.size();
+                            chunk.m_uncompressedSize = static_cast<uint32_t>(uncompressedSize);
+                            chunk.m_rowPitch = rowPitch;
+
+                            if (useZstd)
+                            {
+                                chunk.m_compressedSize = static_cast<uint32_t>(compressedSize);
+                                chunk.m_compressionFormat = static_cast<uint8_t>(RHI::StreamingImageCompressionFormat::Zstd);
+                                dsmipBlob.insert(dsmipBlob.end(), compressedStrip.begin(), compressedStrip.begin() + compressedSize);
+                            }
+                            else
+                            {
+                                chunk.m_compressedSize = static_cast<uint32_t>(uncompressedSize);
+                                chunk.m_compressionFormat = static_cast<uint8_t>(RHI::StreamingImageCompressionFormat::None);
+                                dsmipBlob.insert(dsmipBlob.end(), uncompressedStrip.begin(), uncompressedStrip.end());
+                            }
+
+                            dsPayload.m_chunks.push_back(chunk);
+                        }
+                    }
+                }
+            }
+
+            if (packOk && dsPayload.IsValid() && !dsmipBlob.empty())
+            {
+                AZ::IO::SystemFile dsmipFile;
+                if (dsmipFile.Open(dsmipPath.c_str(),
+                    AZ::IO::SystemFile::SF_OPEN_CREATE | AZ::IO::SystemFile::SF_OPEN_CREATE_PATH | AZ::IO::SystemFile::SF_OPEN_WRITE_ONLY))
+                {
+                    const AZ::IO::SystemFile::SizeType written = dsmipFile.Write(dsmipBlob.data(), dsmipBlob.size());
+                    dsmipFile.Close();
+                    if (written == static_cast<AZ::IO::SystemFile::SizeType>(dsmipBlob.size()))
+                    {
+                        builder.SetDirectStoragePayload(AZStd::move(dsPayload));
+                        hasDirectStorageSidecar = true;
+                    }
+                }
+            }
+        }
+
         bool result = false;
         if (builder.End(outAsset))
         {
-            AZStd::string destPath = GenerateAssetFullPath(ImageAssetType::MipChain, outAsset.GetId().m_subId);
-
             if (saveAsProduct)
             {
                 result = AZ::Utils::SaveObjectToFile(destPath, AZ::DataStream::ST_BINARY, outAsset.GetData(), outAsset.GetData()->GetType(), nullptr);
 
                 if (result)
                 {
+                    if (hasDirectStorageSidecar)
+                    {
+                        AssetBuilderSDK::JobProduct sidecarProduct;
+                        sidecarProduct.m_productAssetType = RPI::ImageMipChainAsset::GetDirectStorageBlobAssetType();
+                        sidecarProduct.m_productSubID = sidecarSubId;
+                        sidecarProduct.m_productFileName = dsmipPath;
+                        sidecarProduct.m_dependenciesHandled = true;
+                        m_jobProducts.emplace_back(AZStd::move(sidecarProduct));
+                    }
+
                     // Save job product
                     AssetBuilderSDK::JobProduct product;
                     product.m_productAssetType = outAsset.GetData()->GetType();
                     product.m_productSubID = outAsset.GetId().m_subId;
                     product.m_productFileName = destPath;
+                    if (hasDirectStorageSidecar)
+                    {
+                        product.m_dependencies.push_back(AssetBuilderSDK::ProductDependency(
+                            Data::AssetId(outAsset.GetId().m_guid, sidecarSubId),
+                            AZ::Data::ProductDependencyInfo::CreateFlags(AZ::Data::AssetLoadBehavior::NoLoad)));
+                        product.m_dependenciesHandled = true;
+                    }
                     m_jobProducts.emplace_back(AZStd::move(product));
                 }
             }
