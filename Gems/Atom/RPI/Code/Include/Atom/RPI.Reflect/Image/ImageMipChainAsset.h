@@ -44,6 +44,7 @@ namespace AZ
             uint32_t m_uncompressedSize = 0;
             uint32_t m_rowPitch = 0;
             uint8_t m_compressionFormat = 0; // Maps to RHI::StreamingImageCompressionFormat
+            uint8_t m_gaclTransformType = 0; // Maps to RHI::StreamingImageGaclTransformType
         };
 
         //! Metadata referencing an external DirectStorage 1.4 (.dsmip) sidecar payload.

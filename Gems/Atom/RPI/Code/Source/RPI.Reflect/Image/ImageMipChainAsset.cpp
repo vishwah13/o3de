@@ -16,6 +16,10 @@
 
 #include <zstd.h>
 
+#if defined(AZ_USE_GACL_SHUFFLE)
+#include <GaclShuffleApi.h>
+#endif
+
 namespace AZ
 {
     namespace RPI
@@ -75,7 +79,7 @@ namespace AZ
             if (auto* serializeContext = azrtti_cast<SerializeContext*>(context))
             {
                 serializeContext->Class<DirectStorageChunkDesc>()
-                    ->Version(1)
+                    ->Version(2)
                     ->Field("m_mipSlice", &DirectStorageChunkDesc::m_mipSlice)
                     ->Field("m_arraySlice", &DirectStorageChunkDesc::m_arraySlice)
                     ->Field("m_depthSlice", &DirectStorageChunkDesc::m_depthSlice)
@@ -88,6 +92,7 @@ namespace AZ
                     ->Field("m_uncompressedSize", &DirectStorageChunkDesc::m_uncompressedSize)
                     ->Field("m_rowPitch", &DirectStorageChunkDesc::m_rowPitch)
                     ->Field("m_compressionFormat", &DirectStorageChunkDesc::m_compressionFormat)
+                    ->Field("m_gaclTransformType", &DirectStorageChunkDesc::m_gaclTransformType)
                     ;
             }
         }
@@ -277,11 +282,51 @@ namespace AZ
                         uncompressedScratch.size(),
                         compressedScratch.data(),
                         compressedScratch.size());
-                    if (ZSTD_isError(decodedSize) || decodedSize != chunk.m_uncompressedSize)
+                    const auto gaclType = static_cast<RHI::StreamingImageGaclTransformType>(chunk.m_gaclTransformType);
+                    const bool validZstdSize =
+                        !ZSTD_isError(decodedSize) &&
+                        decodedSize > 0 &&
+                        (gaclType == RHI::StreamingImageGaclTransformType::BC7
+                            ? decodedSize <= chunk.m_uncompressedSize
+                            : decodedSize == chunk.m_uncompressedSize);
+                    if (!validZstdSize)
                     {
                         AZ_Error("ImageMipChainAsset", false, "ZSTD_decompress failed for '%s': %s", sidecarRelPath.c_str(), ZSTD_getErrorName(decodedSize));
                         success = false;
                         break;
+                    }
+
+                    if (gaclType != RHI::StreamingImageGaclTransformType::None)
+                    {
+#if defined(AZ_USE_GACL_SHUFFLE)
+                        AZStd::vector<uint8_t> unshuffledScratch(chunk.m_uncompressedSize);
+                        const bool unshuffleOk = GaclShuffle_UnshuffleBCn(
+                            uncompressedScratch.data(),
+                            decodedSize,
+                            chunk.m_gaclTransformType,
+                            unshuffledScratch.data(),
+                            unshuffledScratch.size());
+                        if (!unshuffleOk)
+                        {
+                            AZ_Error(
+                                "ImageMipChainAsset",
+                                false,
+                                "GACL CPU unshuffle failed for '%s' (transform=%u).",
+                                sidecarRelPath.c_str(),
+                                static_cast<unsigned>(chunk.m_gaclTransformType));
+                            success = false;
+                            break;
+                        }
+                        uncompressedScratch.swap(unshuffledScratch);
+#else
+                        AZ_Error(
+                            "ImageMipChainAsset",
+                            false,
+                            "Chunk requires GACL unshuffle (%u) but AZ_USE_GACL_SHUFFLE is not enabled.",
+                            static_cast<unsigned>(chunk.m_gaclTransformType));
+                        success = false;
+                        break;
+#endif
                     }
                 }
                 else

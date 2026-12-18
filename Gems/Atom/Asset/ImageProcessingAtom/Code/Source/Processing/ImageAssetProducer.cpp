@@ -33,6 +33,10 @@
 #include <wrl/client.h>
 #endif
 
+#if defined(AZ_USE_GACL_SHUFFLE)
+#include <GaclShuffleApi.h>
+#endif
+
 #include <AzToolsFramework/API/EditorAssetSystemAPI.h>
 
 namespace ImageProcessingAtom
@@ -43,6 +47,37 @@ namespace ImageProcessingAtom
     {
         // Trying to fit as many as mips to 64k memory for one mip chain
         const uint32_t s_mininumMipBlockSize = 64 * 1024;
+
+#if defined(AZ_USE_GACL_SHUFFLE)
+        uint32_t RHIFormatToGaclDxgiFormat(RHI::Format format)
+        {
+            switch (format)
+            {
+            case RHI::Format::BC1_UNORM:
+                return 71u; // DXGI_FORMAT_BC1_UNORM
+            case RHI::Format::BC1_UNORM_SRGB:
+                return 72u; // DXGI_FORMAT_BC1_UNORM_SRGB
+            case RHI::Format::BC3_UNORM:
+                return 77u; // DXGI_FORMAT_BC3_UNORM
+            case RHI::Format::BC3_UNORM_SRGB:
+                return 78u; // DXGI_FORMAT_BC3_UNORM_SRGB
+            case RHI::Format::BC4_UNORM:
+                return 80u; // DXGI_FORMAT_BC4_UNORM
+            case RHI::Format::BC4_SNORM:
+                return 81u; // DXGI_FORMAT_BC4_SNORM
+            case RHI::Format::BC5_UNORM:
+                return 83u; // DXGI_FORMAT_BC5_UNORM
+            case RHI::Format::BC5_SNORM:
+                return 84u; // DXGI_FORMAT_BC5_SNORM
+            case RHI::Format::BC7_UNORM:
+                return 98u; // DXGI_FORMAT_BC7_UNORM
+            case RHI::Format::BC7_UNORM_SRGB:
+                return 99u; // DXGI_FORMAT_BC7_UNORM_SRGB
+            default:
+                return 0u;  // DXGI_FORMAT_UNKNOWN
+            }
+        }
+#endif
     }
 
     ImageAssetProducer::ImageAssetProducer(
@@ -378,9 +413,39 @@ namespace ImageProcessingAtom
 
                             size_t compressedSize = 0;
                             bool useZstd = false;
+                            RHI::StreamingImageGaclTransformType gaclTransform = RHI::StreamingImageGaclTransformType::None;
+
+#if defined(AZ_USE_GACL_SHUFFLE)
+                            const uint32_t gaclDxgiFormat = RHIFormatToGaclDxgiFormat(format);
+                            const bool canUseGacl =
+                                (gaclDxgiFormat != 0u) &&
+                                (rowPitch == layout.m_bytesPerRow) &&
+                                (uncompressedSize >= 4096u);
+                            if (canUseGacl)
+                            {
+                                compressedStrip.resize(uncompressedSize);
+                                size_t gaclBytes = 0;
+                                uint8_t gaclTransformRaw = 0;
+                                if (GaclShuffle_CompressBCn(
+                                    uncompressedStrip.data(),
+                                    uncompressedSize,
+                                    gaclDxgiFormat,
+                                    6,
+                                    compressedStrip.data(),
+                                    compressedStrip.size(),
+                                    &gaclBytes,
+                                    &gaclTransformRaw) &&
+                                    gaclBytes > 0 && gaclBytes < uncompressedSize)
+                                {
+                                    compressedSize = gaclBytes;
+                                    useZstd = true;
+                                    gaclTransform = static_cast<RHI::StreamingImageGaclTransformType>(gaclTransformRaw);
+                                }
+                            }
+#endif
 
 #if defined(AZ_DX12_USE_DIRECTSTORAGE)
-                            if (dsCodec)
+                            if (!useZstd && dsCodec)
                             {
                                 const size_t maxBound = dsCodec->CompressBufferBound(uncompressedSize);
                                 compressedStrip.resize(maxBound);
@@ -430,12 +495,14 @@ namespace ImageProcessingAtom
                             {
                                 chunk.m_compressedSize = static_cast<uint32_t>(compressedSize);
                                 chunk.m_compressionFormat = static_cast<uint8_t>(RHI::StreamingImageCompressionFormat::Zstd);
+                                chunk.m_gaclTransformType = static_cast<uint8_t>(gaclTransform);
                                 dsmipBlob.insert(dsmipBlob.end(), compressedStrip.begin(), compressedStrip.begin() + compressedSize);
                             }
                             else
                             {
                                 chunk.m_compressedSize = static_cast<uint32_t>(uncompressedSize);
                                 chunk.m_compressionFormat = static_cast<uint8_t>(RHI::StreamingImageCompressionFormat::None);
+                                chunk.m_gaclTransformType = static_cast<uint8_t>(RHI::StreamingImageGaclTransformType::None);
                                 dsmipBlob.insert(dsmipBlob.end(), uncompressedStrip.begin(), uncompressedStrip.end());
                             }
 

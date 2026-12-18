@@ -82,6 +82,26 @@ namespace AZ
                 }
                 return flags;
             }
+
+            DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE ToDStorageGaclTransform(RHI::StreamingImageGaclTransformType type)
+            {
+                switch (type)
+                {
+                case RHI::StreamingImageGaclTransformType::BC1:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC1;
+                case RHI::StreamingImageGaclTransformType::BC3:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC3;
+                case RHI::StreamingImageGaclTransformType::BC4:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC4;
+                case RHI::StreamingImageGaclTransformType::BC5:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC5;
+                case RHI::StreamingImageGaclTransformType::BC7:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC7;
+                case RHI::StreamingImageGaclTransformType::None:
+                default:
+                    return DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+                }
+            }
         } // namespace
 
         static DirectStorageQueue* s_activeDirectStorageQueue = nullptr;
@@ -92,13 +112,15 @@ namespace AZ
             {
                 AZ_Printf(
                     "DX12::DirectStorage",
-                    "Stats: completedRequests=%llu (textureRequests=%llu, bufferRequests=%llu), compressedBytesRead=%llu, uncompressedBytesWritten=%llu, ZstdSupport=%s, gpuDecomp=%s, staging=%u MiB",
+                    "Stats: completedRequests=%llu (textureRequests=%llu, bufferRequests=%llu, gaclShuffledRequests=%llu), compressedBytesRead=%llu, uncompressedBytesWritten=%llu, ZstdSupport=%s, gaclShuffle=%s, gpuDecomp=%s, staging=%u MiB",
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetCompletedRequestCount()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetTextureRequestCount()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetBufferRequestCount()),
+                    static_cast<unsigned long long>(s_activeDirectStorageQueue->GetGaclShuffledRequestCount()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetCompressedBytesRead()),
                     static_cast<unsigned long long>(s_activeDirectStorageQueue->GetUncompressedBytesWritten()),
                     s_activeDirectStorageQueue->GetZstdSupportString().c_str(),
+                    s_activeDirectStorageQueue->IsGaclShuffleSupported() ? "enabled" : "disabled",
                     r_dx12DirectStorageGpuDecompression ? "enabled" : "disabled",
                     static_cast<unsigned int>(r_dx12DirectStorageStagingMB));
             }
@@ -172,9 +194,19 @@ namespace AZ
             queueDesc.Name = "O3DE_Atom_DX12_DirectStorage_Zstd";
             queueDesc.Device = device.GetDevice();
             queueDesc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
-            queueDesc.UsesGaclShuffleTransform = FALSE;
+            queueDesc.UsesGaclShuffleTransform = TRUE;
 
             hr = m_factory->CreateQueue1(&queueDesc, IID_PPV_ARGS(m_queue.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || !m_queue)
+            {
+                AZ_Warning(
+                    "DX12::DirectStorage",
+                    false,
+                    "IDStorageFactory1::CreateQueue1(Zstd+GACL) failed (0x%08X). Retrying without GACL shuffle transforms.",
+                    static_cast<unsigned int>(hr));
+                queueDesc.UsesGaclShuffleTransform = FALSE;
+                hr = m_factory->CreateQueue1(&queueDesc, IID_PPV_ARGS(m_queue.ReleaseAndGetAddressOf()));
+            }
             if (FAILED(hr) || !m_queue)
             {
                 AZ_Warning("DX12::DirectStorage", false, "IDStorageFactory1::CreateQueue1(Zstd) failed (0x%08X). Falling back to CPU streaming.", static_cast<unsigned int>(hr));
@@ -197,16 +229,18 @@ namespace AZ
             m_queue->Query1(&queueInfo);
 
             m_zstdSupportString = FormatCompressionSupport(zstdSupport);
+            m_gaclShuffleSupported = (queueInfo.Desc.UsesGaclShuffleTransform != FALSE);
             m_initialized = true;
             s_activeDirectStorageQueue = this;
 
             AZ_Printf(
                 "DX12::DirectStorage",
-                "Initialized DirectStorage 1.4 (SDK=%d, capacity=%u, staging=%u MiB, gpuDecomp=%s, ZstdSupport=%s, compressionFmt=%u)",
+                "Initialized DirectStorage 1.4 (SDK=%d, capacity=%u, staging=%u MiB, gpuDecomp=%s, gaclShuffle=%s, ZstdSupport=%s, compressionFmt=%u)",
                 DSTORAGE_SDK_VERSION,
                 static_cast<unsigned int>(queueInfo.Desc.Capacity),
                 stagingMB,
                 r_dx12DirectStorageGpuDecompression ? "enabled" : "disabled",
+                m_gaclShuffleSupported ? "enabled" : "disabled",
                 m_zstdSupportString.c_str(),
                 static_cast<unsigned int>(queueInfo.Desc.CompressionFormat));
         }
@@ -242,6 +276,7 @@ namespace AZ
             m_factory.Reset();
             m_uploadFence.Shutdown();
             m_device = nullptr;
+            m_gaclShuffleSupported = false;
             m_initialized = false;
         }
 
@@ -256,7 +291,12 @@ namespace AZ
             {
                 return true;
             }
-            return m_uploadFence.GetCompletedValue() >= fenceValue;
+            const uint64_t completedValue = m_uploadFence.GetCompletedValue();
+            if (completedValue == UINT64_MAX)
+            {
+                return true;
+            }
+            return completedValue >= fenceValue;
         }
 
         void DirectStorageQueue::WaitForUpload(uint64_t fenceValue)
@@ -325,6 +365,7 @@ namespace AZ
 
             uint64_t totalCompressedBytes = 0;
             uint64_t totalUncompressedBytes = 0;
+            uint32_t totalGaclShuffledRequests = 0;
 
             for (const RHI::StreamingImageDirectStorageChunk& chunk : source.m_chunks)
             {
@@ -389,7 +430,25 @@ namespace AZ
                     (chunk.m_compressionFormat == RHI::StreamingImageCompressionFormat::Zstd)
                     ? DSTORAGE_COMPRESSION_FORMAT_ZSTD
                     : DSTORAGE_COMPRESSION_FORMAT_NONE;
-                dsReq.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+                const DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE gaclTransform =
+                    (dsReq.Options.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_ZSTD)
+                    ? ToDStorageGaclTransform(chunk.m_gaclTransformType)
+                    : DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+                if (gaclTransform != DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE && !m_gaclShuffleSupported)
+                {
+                    AZ_Warning(
+                        "DX12::DirectStorage",
+                        false,
+                        "Texture '%s' requires GACL transform %u, which is unsupported on this DirectStorage queue; falling back to CPU.",
+                        source.m_filePath.c_str(),
+                        static_cast<unsigned int>(gaclTransform));
+                    return 0;
+                }
+                dsReq.Options.GaclTransformType = gaclTransform;
+                if (gaclTransform != DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE)
+                {
+                    ++totalGaclShuffledRequests;
+                }
 
                 dsReq.Source.File.Source = dsFile.Get();
                 dsReq.Source.File.Offset = chunk.m_fileOffset;
@@ -458,6 +517,7 @@ namespace AZ
                     entry.m_completeCallback = request.m_waitForUpload ? RHI::CompleteCallback{} : request.m_completeCallback;
                     entry.m_fenceValue = fenceValue;
                     entry.m_requestCount = totalRequests;
+                    entry.m_gaclShuffledCount = totalGaclShuffledRequests;
                     entry.m_isBufferUpload = false;
                     entry.m_compressedBytes = totalCompressedBytes;
                     entry.m_uncompressedBytes = totalUncompressedBytes;
@@ -662,17 +722,34 @@ namespace AZ
 
             AZStd::vector<PendingUpload> completed;
             bool hasRemaining = false;
+            bool deviceRemoved = false;
             {
                 AZStd::lock_guard<AZStd::mutex> lock(m_callbackMutex);
                 const uint64_t completedValue = m_uploadFence.GetCompletedValue();
-                const uint64_t limit = AZStd::min(completedValue, fenceValue);
-
-                while (!m_pendingUploads.empty() && m_pendingUploads.front().m_fenceValue <= limit)
+                if (completedValue == UINT64_MAX)
                 {
-                    completed.push_back(AZStd::move(m_pendingUploads.front()));
-                    m_pendingUploads.pop();
+                    deviceRemoved = true;
                 }
-                hasRemaining = !m_pendingUploads.empty();
+                else
+                {
+                    const uint64_t limit = AZStd::min(completedValue, fenceValue);
+
+                    while (!m_pendingUploads.empty() && m_pendingUploads.front().m_fenceValue <= limit)
+                    {
+                        completed.push_back(AZStd::move(m_pendingUploads.front()));
+                        m_pendingUploads.pop();
+                    }
+                    hasRemaining = !m_pendingUploads.empty();
+                }
+            }
+
+            if (deviceRemoved)
+            {
+                AZ_Error(
+                    "DX12::DirectStorage",
+                    false,
+                    "DirectStorage upload fence reported DEVICE_REMOVED (UINT64_MAX); retaining in-flight file handles.");
+                return;
             }
 
             for (PendingUpload& item : completed)
@@ -685,6 +762,10 @@ namespace AZ
                 else
                 {
                     m_textureRequests.fetch_add(item.m_requestCount, AZStd::memory_order_relaxed);
+                    if (item.m_gaclShuffledCount > 0)
+                    {
+                        m_gaclShuffledRequests.fetch_add(item.m_gaclShuffledCount, AZStd::memory_order_relaxed);
+                    }
                 }
                 m_compressedBytesRead.fetch_add(item.m_compressedBytes, AZStd::memory_order_relaxed);
                 m_uncompressedBytesWritten.fetch_add(item.m_uncompressedBytes, AZStd::memory_order_relaxed);
@@ -716,6 +797,11 @@ namespace AZ
             return m_bufferRequests.load(AZStd::memory_order_relaxed);
         }
 
+        uint64_t DirectStorageQueue::GetGaclShuffledRequestCount() const
+        {
+            return m_gaclShuffledRequests.load(AZStd::memory_order_relaxed);
+        }
+
         uint64_t DirectStorageQueue::GetCompressedBytesRead() const
         {
             return m_compressedBytesRead.load(AZStd::memory_order_relaxed);
@@ -724,6 +810,11 @@ namespace AZ
         uint64_t DirectStorageQueue::GetUncompressedBytesWritten() const
         {
             return m_uncompressedBytesWritten.load(AZStd::memory_order_relaxed);
+        }
+
+        bool DirectStorageQueue::IsGaclShuffleSupported() const
+        {
+            return m_gaclShuffleSupported;
         }
 
         const AZStd::string& DirectStorageQueue::GetZstdSupportString() const
@@ -746,8 +837,10 @@ namespace AZ
         uint64_t DirectStorageQueue::GetCompletedRequestCount() const { return 0; }
         uint64_t DirectStorageQueue::GetTextureRequestCount() const { return 0; }
         uint64_t DirectStorageQueue::GetBufferRequestCount() const { return 0; }
+        uint64_t DirectStorageQueue::GetGaclShuffledRequestCount() const { return 0; }
         uint64_t DirectStorageQueue::GetCompressedBytesRead() const { return 0; }
         uint64_t DirectStorageQueue::GetUncompressedBytesWritten() const { return 0; }
+        bool DirectStorageQueue::IsGaclShuffleSupported() const { return false; }
         const AZStd::string& DirectStorageQueue::GetZstdSupportString() const { return m_zstdSupportString; }
 
 #endif // AZ_DX12_USE_DIRECTSTORAGE

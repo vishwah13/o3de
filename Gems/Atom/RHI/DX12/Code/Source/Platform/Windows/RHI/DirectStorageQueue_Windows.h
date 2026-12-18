@@ -63,8 +63,10 @@ namespace AZ
             uint64_t GetCompletedRequestCount() const;
             uint64_t GetTextureRequestCount() const;
             uint64_t GetBufferRequestCount() const;
+            uint64_t GetGaclShuffledRequestCount() const;
             uint64_t GetCompressedBytesRead() const;
             uint64_t GetUncompressedBytesWritten() const;
+            bool IsGaclShuffleSupported() const;
             const AZStd::string& GetZstdSupportString() const;
 
         private:
@@ -75,6 +77,7 @@ namespace AZ
                 RHI::CompleteCallback m_completeCallback;
                 uint64_t m_fenceValue = 0;
                 uint32_t m_requestCount = 0;
+                uint32_t m_gaclShuffledCount = 0;
                 bool m_isBufferUpload = false;
                 uint64_t m_compressedBytes = 0;
                 uint64_t m_uncompressedBytes = 0;
@@ -91,10 +94,12 @@ namespace AZ
             AZStd::queue<PendingUpload> m_pendingUploads;
 #endif
             bool m_initialized = false;
+            bool m_gaclShuffleSupported = false;
             AZStd::string m_zstdSupportString;
             AZStd::atomic<uint64_t> m_completedRequests{ 0 };
             AZStd::atomic<uint64_t> m_textureRequests{ 0 };
             AZStd::atomic<uint64_t> m_bufferRequests{ 0 };
+            AZStd::atomic<uint64_t> m_gaclShuffledRequests{ 0 };
             AZStd::atomic<uint64_t> m_compressedBytesRead{ 0 };
             AZStd::atomic<uint64_t> m_uncompressedBytesWritten{ 0 };
         };

@@ -45,6 +45,18 @@ namespace AZ::RHI
         Zstd = 1
     };
 
+    //! GACL BCn shuffle transform applied prior to Zstd compression.
+    //! Enum values match DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE in DirectStorage 1.4.
+    enum class StreamingImageGaclTransformType : uint8_t
+    {
+        None = 0,
+        BC1 = 1,
+        BC3 = 2,
+        BC4 = 3,
+        BC5 = 4,
+        BC7 = 5
+    };
+
     //! Describes one contiguous compressed or uncompressed byte range in a file
     //! targeting a texture strip inside a subresource.
     struct StreamingImageDirectStorageChunk
@@ -59,6 +71,7 @@ namespace AZ::RHI
         uint32_t m_uncompressedSize = 0;
         uint32_t m_rowPitch = 0;
         StreamingImageCompressionFormat m_compressionFormat = StreamingImageCompressionFormat::None;
+        StreamingImageGaclTransformType m_gaclTransformType = StreamingImageGaclTransformType::None;
     };
 
     //! Describes file-to-GPU DirectStorage sources for expanding a streaming image.

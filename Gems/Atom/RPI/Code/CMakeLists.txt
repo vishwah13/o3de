@@ -50,6 +50,20 @@ ly_add_target(
             Gem::Atom_RHI.Public
 )
 
+if(${PAL_PLATFORM_NAME} STREQUAL "Windows")
+    find_package(GaclShuffle QUIET)
+    if(GaclShuffle_FOUND)
+        ly_target_link_libraries(${gem_name}.Public
+            PRIVATE
+                3rdParty::GaclShuffle
+        )
+        target_compile_definitions(${gem_name}.Public
+            PRIVATE
+                AZ_USE_GACL_SHUFFLE=1
+        )
+    endif()
+endif()
+
 ################################################################################
 # Private
 ################################################################################

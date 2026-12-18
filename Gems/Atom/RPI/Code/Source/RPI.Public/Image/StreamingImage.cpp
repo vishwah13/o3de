@@ -598,6 +598,7 @@ namespace AZ
                                 dstChunk.m_uncompressedSize = srcChunk.m_uncompressedSize;
                                 dstChunk.m_rowPitch = srcChunk.m_rowPitch;
                                 dstChunk.m_compressionFormat = static_cast<RHI::StreamingImageCompressionFormat>(srcChunk.m_compressionFormat);
+                                dstChunk.m_gaclTransformType = static_cast<RHI::StreamingImageGaclTransformType>(srcChunk.m_gaclTransformType);
                                 dsRequest.m_directStorageSource.m_chunks.push_back(dstChunk);
                             }
 
